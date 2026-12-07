@@ -1,0 +1,11 @@
+{
+  "extends": "rad_opd_sequential.json",
+  "run_name": "rad_opd_short_steering_formal",
+  "data": {
+    "train_path": "data/rad_opd/short_train.jsonl",
+    "expected_examples": 212
+  },
+  "distillation": {
+    "teacher_steering_weight": 0.25
+  }
+}

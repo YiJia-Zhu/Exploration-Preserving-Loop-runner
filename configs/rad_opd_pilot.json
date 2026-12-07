@@ -1,0 +1,34 @@
+{
+  "extends": "rad_opd.json",
+  "run_name": "rad_opd_pilot",
+  "data": {
+    "train_path": "data/DAPO-Math-17k/data/dapo-math-17k.parquet",
+    "expected_examples": 1791700,
+    "max_prompt_tokens": 49152
+  },
+  "algorithm": {
+    "teacher_update": "frozen",
+    "rad_tau": {
+      "initial_thresholds": [0.8, 0.6, 0.4, 0.3, 0.25, 0.2, 0.15]
+    }
+  },
+  "optimization": {
+    "updates": 16,
+    "global_batch_size": 16
+  },
+  "rollout": {
+    "prompts_per_batch": 4,
+    "responses_per_prompt": 4,
+    "max_new_tokens": 16384,
+    "sample_seeds": [42, 43, 44, 45]
+  },
+  "evaluation": {
+    "data_path": "ep_loop_runs/aime2024_phase0_20261125_FI3s1w/aime/aime2024.jsonl",
+    "max_new_tokens": 16384,
+    "budget_slices": [2048, 4096, 8192, 16384],
+    "ragged_thresholds": [0.20, 0.45]
+  },
+  "implementation": {
+    "save_every_updates": 4
+  }
+}

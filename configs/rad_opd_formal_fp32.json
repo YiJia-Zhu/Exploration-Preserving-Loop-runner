@@ -1,0 +1,44 @@
+{
+  "extends": "rad_opd.json",
+  "run_name": "rad_opd_formal_fp32",
+  "model": {
+    "enable_thinking": true
+  },
+  "data": {
+    "train_path": "data/dapo_formal/train.jsonl",
+    "expected_examples": 17384
+  },
+  "algorithm": {
+    "rad_tau": {
+      "initial_thresholds": [],
+      "fixed": 0.20,
+      "low_probability": 0.8,
+      "low_range": [0.18, 0.40],
+      "anchors": [0.40, 0.50, 0.60, 1.0]
+    }
+  },
+  "optimization": {
+    "updates": 8,
+    "global_batch_size": 16,
+    "learning_rate": 1e-6,
+    "student_mixed_precision": "none",
+    "mixed_precision": "bf16"
+  },
+  "rollout": {
+    "prompts_per_batch": 4,
+    "responses_per_prompt": 4,
+    "sample_seeds": [42, 43, 44, 45],
+    "max_new_tokens": 32768,
+    "top_p": 0.7,
+    "mask_repetitive_suffix": false
+  },
+  "evaluation": {
+    "data_path": "ep_loop_runs/aime2024_phase0_20261125_FI3s1w/aime/aime2024.jsonl",
+    "max_new_tokens": 32768,
+    "budget_slices": [2048, 4096, 8192, 16384, 32768],
+    "ragged_thresholds": [0.15, 0.18, 0.20, 0.22, 0.25, 0.30, 0.40, 0.60, 1.0]
+  },
+  "implementation": {
+    "save_every_updates": 4
+  }
+}

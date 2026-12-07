@@ -1,0 +1,44 @@
+{
+  "extends": "a_loopopd.json",
+  "run_name": "LoopOPD",
+  "seed": 42,
+  "data": {
+    "train_path": "data/DAPO-Math-17k/data/dapo-math-17k.parquet",
+    "expected_examples": 1791700
+  },
+  "algorithm": {
+    "student_policy": "fixed",
+    "teacher_distribution": "full_vocab",
+    "teacher_top_k": null,
+    "stop_loss_weight": 0.0
+  },
+  "optimization": {"updates": 16, "global_batch_size": 16, "student_mixed_precision": "none"},
+  "rollout": {"prompts_per_batch": 4, "responses_per_prompt": 4},
+  "screening": {"candidate_questions": 512},
+  "evaluation": {
+    "inference_backend": "vllm",
+    "student_policy": "fixed",
+    "student_loops": [2],
+    "samples_per_problem": 4,
+    "max_new_tokens": 8192,
+    "data_path": "../huggingface_datasets/MATH-500/test.jsonl",
+    "expected_examples": 500,
+    "suite": "math500",
+    "scope": "MATH-500 boxed answers scored with Math-Verify"
+  },
+  "distillation": {"question_filter": "all", "require_eos": false},
+  "implementation": {
+    "training_backend": "verl",
+    "execution_mode": "vllm_fixed",
+    "rollout_backend": "vllm",
+    "teacher_backend": "hf",
+    "phase_offload": true,
+    "vllm_python_bin": "ep_loop_envs/vllm026/bin/python",
+    "vllm_attention_backend": "FLASHINFER",
+    "vllm_memory_fraction": 0.8,
+    "vllm_rollout_ngram": false,
+    "checkpoint_layout": "split",
+    "save_every_updates": 4,
+    "resume_save_every_updates": 1
+  }
+}
