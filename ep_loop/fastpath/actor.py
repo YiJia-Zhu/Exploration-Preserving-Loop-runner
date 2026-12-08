@@ -130,6 +130,28 @@ class VllmActor:
             seconds = sum(timing.values()) if timing else result['seconds']
             yield index, response, seconds
 
+    def iter_fixed_responses(self, requests):
+        """Queue all fixed-depth requests and yield each completed response."""
+        if not requests:
+            return
+        request = dict(op='generate_fixed_stream', requests=requests, logprobs=None)
+        self.process.stdin.write(json.dumps(request) + '\n')
+        self.process.stdin.flush()
+        pending = set(range(len(requests)))
+        while True:
+            message = self._read()
+            if message.get('ok') is not True:
+                raise RuntimeError(message)
+            if message.get('done'):
+                if pending:
+                    raise RuntimeError('vLLM returned an incomplete stream')
+                return
+            index = message['index']
+            if index not in pending:
+                raise RuntimeError(f'Unexpected vLLM response index {index}')
+            pending.remove(index)
+            yield index, message['response']
+
     def teacher_trace(self, requests, output):
         return self.request('teacher_trace',requests=requests,output=str(output))
 

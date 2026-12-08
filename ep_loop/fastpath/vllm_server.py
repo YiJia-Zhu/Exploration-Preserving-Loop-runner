@@ -164,12 +164,33 @@ def main():
                                 raise RuntimeError('Teacher prefill trace differs from supplied student text')
                             responses.append(trace)
                         result=dict(responses=responses,seconds=time.perf_counter()-start,executed_loops=args.loops)
-                    elif op=='generate':
+                    elif op in ('generate', 'generate_fixed_stream'):
                         if sleeping:engine.wake_up();sleeping=False
                         sampling=[SamplingParams(temperature=r['temperature'],top_p=r['top_p'],
                             max_tokens=r['max_new_tokens'],seed=r['seed'],logprobs=request.get('logprobs',20),
                             min_tokens=r.get('min_new_tokens',0),ignore_eos=r.get('ignore_eos',False),
                             detokenize=False,repetition_detection=repetition_detection) for r in request['requests']]
+                        prompts = [dict(prompt_token_ids=r['input_ids']) for r in request['requests']]
+                        if op == 'generate_fixed_stream':
+                            if not native_fixed or args.rollout_ngram:
+                                raise ValueError('Streaming screening requires native fixed-depth Ouro without speculation')
+                            from vllm.sampling_params import RequestOutputKind
+
+                            for params in sampling:
+                                params.output_kind = RequestOutputKind.FINAL_ONLY
+                            indices = {ident: index for index, ident in enumerate(
+                                engine.enqueue(prompts, sampling, use_tqdm=False))}
+                            while engine.llm_engine.has_unfinished_requests():
+                                for row in engine.llm_engine.step():
+                                    if row.finished:
+                                        completion = row.outputs[0]
+                                        emit(dict(ok=True, index=indices.pop(row.request_id), response=dict(
+                                            token_ids=list(completion.token_ids),
+                                            finish_reason=completion.finish_reason)))
+                            if indices:
+                                raise RuntimeError('vLLM finished with unanswered screening requests')
+                            emit(dict(ok=True, done=True))
+                            continue
                         before=counters()
                         if native_readout:
                             engine.collective_rpc('ep_begin_native_readout')
@@ -177,7 +198,7 @@ def main():
                             engine.collective_rpc('ep_start_trace')
                         start=time.perf_counter()
                         try:
-                            outputs=engine.generate([dict(prompt_token_ids=r['input_ids']) for r in request['requests']],sampling,use_tqdm=False)
+                            outputs=engine.generate(prompts,sampling,use_tqdm=False)
                             elapsed=time.perf_counter()-start
                         finally:
                             if native_readout:
