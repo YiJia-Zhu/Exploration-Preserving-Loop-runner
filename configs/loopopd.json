@@ -37,8 +37,6 @@
     "vllm_attention_backend": "FLASHINFER",
     "vllm_memory_fraction": 0.8,
     "vllm_rollout_ngram": false,
-    "checkpoint_layout": "split",
-    "save_every_updates": 4,
-    "resume_save_every_updates": 1
+    "checkpoint_layout": "split"
   }
 }

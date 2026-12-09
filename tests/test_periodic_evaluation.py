@@ -1,4 +1,4 @@
-"""Every-five evaluation, model-only persistence, and distributed RNG isolation."""
+"""Periodic evaluation, model-only persistence, and distributed RNG isolation."""
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -29,7 +29,11 @@ class TinyModel(torch.nn.Linear):
         (Path(folder)/'config.json').write_text('{}')
 
 
-def config():return load_config(ROOT/'configs/vllm_fixed_top_n_current.json')
+def config():
+    settings = load_config(ROOT/'configs/vllm_fixed_top_n_current.json')
+    settings['implementation']['save_every_updates'] = 5
+    settings['evaluation']['every_updates'] = 5
+    return settings
 
 
 class ClosingResource:
@@ -70,19 +74,19 @@ def distributed_evaluation(rank,directory,fail):
 
 
 class PeriodicEvaluationTests(unittest.TestCase):
-    def test_default_fixed_profiles_evaluate_every_five_and_resume_only_at_final(self):
+    def test_default_fixed_profiles_evaluate_every_sixteen_and_resume_only_at_final(self):
         for name in ('vllm_fixed_top_n','vllm_fixed_top_n_current','vllm_fixed_d_loopopd','vllm_fixed_endpoint'):
             c=validate_config(load_config(ROOT/'configs'/f'{name}.json'))
             self.assertEqual(c['implementation']['checkpoint_layout'],'model_only')
             self.assertFalse(c['implementation']['save_optimizer'])
             self.assertTrue(c['implementation']['save_final_resume'])
-            self.assertEqual(c['implementation']['save_every_updates'],5)
-            self.assertEqual(c['evaluation']['every_updates'],5)
-            self.assertEqual([i for i in range(1,13) if evaluation_due(c,i,12)],[5,10,12])
-            self.assertEqual([i for i in range(1,13) if checkpoint_due(c['implementation'],i,12)[0]],
-                             [5,10,12])
-            self.assertEqual([i for i in range(1,13) if checkpoint_due(c['implementation'],i,12)[1]],
-                             [12])
+            self.assertEqual(c['implementation']['save_every_updates'],16)
+            self.assertEqual(c['evaluation']['every_updates'],16)
+            self.assertEqual([i for i in range(1,37) if evaluation_due(c,i,36)],[16,32,36])
+            self.assertEqual([i for i in range(1,37) if checkpoint_due(c['implementation'],i,36)[0]],
+                             [16,32,36])
+            self.assertEqual([i for i in range(1,37) if checkpoint_due(c['implementation'],i,36)[1]],
+                             [36])
         c=load_config(ROOT/'configs/hf_shared_ep_d_loopopd.json')
         self.assertEqual(validate_config(c)['evaluation']['every_updates'],0)
 

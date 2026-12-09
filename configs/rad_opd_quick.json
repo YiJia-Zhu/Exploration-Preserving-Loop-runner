@@ -18,8 +18,7 @@
     "responses_per_prompt": 4,
     "sample_seeds": [42, 43, 44, 45],
     "max_new_tokens": 4096,
-    "top_p": 0.7,
-    "mask_repetitive_suffix": false
+    "top_p": 0.7
   },
   "distillation": {
     "student_top_k": 0

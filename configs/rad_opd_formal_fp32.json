@@ -29,16 +29,12 @@
     "responses_per_prompt": 4,
     "sample_seeds": [42, 43, 44, 45],
     "max_new_tokens": 32768,
-    "top_p": 0.7,
-    "mask_repetitive_suffix": false
+    "top_p": 0.7
   },
   "evaluation": {
     "data_path": "ep_loop_runs/aime2024_phase0_20261125_FI3s1w/aime/aime2024.jsonl",
     "max_new_tokens": 32768,
     "budget_slices": [2048, 4096, 8192, 16384, 32768],
     "ragged_thresholds": [0.15, 0.18, 0.20, 0.22, 0.25, 0.30, 0.40, 0.60, 1.0]
-  },
-  "implementation": {
-    "save_every_updates": 4
   }
 }

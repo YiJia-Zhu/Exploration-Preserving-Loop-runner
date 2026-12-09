@@ -65,7 +65,7 @@
     "microbatch_responses": 1,
     "readout_chunk_size": 128,
     "checkpoint_readout": true,
-    "save_every_updates": 20,
+    "save_every_updates": 16,
     "save_optimizer": true,
     "write_rollout_text": true
   },

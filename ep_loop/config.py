@@ -256,11 +256,11 @@ def validate_training_config(config, *, resume=None):
     from .data import RANDOM_PROMPT_SAMPLING, SEQUENTIAL_PROMPT_SAMPLING
     from .execution import HF_RAD_OPD, VLLM_FIXED, execution_mode
 
+    saved = json.loads((Path(resume) / 'run_config.json').read_text()) if resume is not None else None
     data = config['data']
     if 'prompt_sampling' not in data:
         sampling = SEQUENTIAL_PROMPT_SAMPLING
-        if resume is not None:
-            saved = json.loads((Path(resume) / 'run_config.json').read_text())
+        if saved is not None:
             sampling = saved['data'].get('prompt_sampling', RANDOM_PROMPT_SAMPLING)
         data['prompt_sampling'] = sampling
     config = validate_config(config)
@@ -296,6 +296,12 @@ def validate_training_config(config, *, resume=None):
             raise ValueError(f'rollout.{key} must be a boolean')
     if 'drop_repetitive' in rollout:
         rollout.setdefault('mask_repetitive_suffix', rollout.pop('drop_repetitive'))
+    if 'mask_repetitive_suffix' not in rollout:
+        mask = True
+        if saved is not None:
+            saved_rollout = saved['rollout']
+            mask = saved_rollout.get('mask_repetitive_suffix', saved_rollout.get('drop_repetitive', False))
+        rollout['mask_repetitive_suffix'] = mask
     distillation = config.get('distillation', {})
     student_top_k = distillation.get('student_top_k', 0)
     if type(student_top_k) is not int or student_top_k < 0:

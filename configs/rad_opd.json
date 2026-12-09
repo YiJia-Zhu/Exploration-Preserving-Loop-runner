@@ -3,7 +3,7 @@
   "run_name": "rad_opd",
   "data": {
     "train_path": "data/rad_opd/train.jsonl",
-    "expected_examples": 512
+    "expected_examples": 686
   },
   "algorithm": {
     "student_policy": "ragged",
@@ -25,7 +25,7 @@
     }
   },
   "optimization": {"student_mixed_precision": "none"},
-  "rollout": {"max_new_tokens": 16384, "use_cache": true, "mask_repetitive_suffix": true},
+  "rollout": {"max_new_tokens": 16384, "use_cache": true},
   "evaluation": {
     "student_policy": "ragged",
     "student_loops": [4],
@@ -42,8 +42,7 @@
     "execution_mode": "hf_rad_opd",
     "rollout_backend": "vllm-rlt",
     "teacher_backend": "hf",
-    "checkpoint_layout": "split",
-    "resume_save_every_updates": 1
+    "checkpoint_layout": "split"
   },
   "distillation": {"question_filter": "all", "require_eos": false},
   "paper": {

@@ -27,8 +27,5 @@
     "max_new_tokens": 16384,
     "budget_slices": [2048, 4096, 8192, 16384],
     "ragged_thresholds": [0.20, 0.45]
-  },
-  "implementation": {
-    "save_every_updates": 4
   }
 }

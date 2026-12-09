@@ -36,6 +36,8 @@ def validate_resume_config(saved, current, completed, *, allow_fixed_tau_change=
     for config in (old,new):
         # Older checkpoints omitted the policy and used random sampling.
         config['data'].setdefault('prompt_sampling', RANDOM_PROMPT_SAMPLING)
+        rollout = config['rollout']
+        rollout.setdefault('mask_repetitive_suffix', rollout.pop('drop_repetitive', False))
         # A path can be written relative to the project or through an asset link.
         for section, key in (('model', 'path'), ('data', 'train_path'),
                              ('data', 'correctness_cache'), ('data', 'rad_offline_responses')):

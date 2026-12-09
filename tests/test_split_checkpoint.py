@@ -30,6 +30,7 @@ class Model(torch.nn.Linear):
 def config():
     value=load_config(ROOT/'configs/vllm_fixed_top_n_current.json')
     value['optimization']['updates']=100
+    value['evaluation']['every_updates']=5
     value['implementation'].update(checkpoint_layout='split',save_every_updates=5,
         resume_save_every_updates=5,keep_latest_checkpoints=0,save_optimizer=True)
     return value

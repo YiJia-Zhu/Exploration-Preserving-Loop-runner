@@ -300,7 +300,7 @@ def collect_samples(engine, student, batcher, config, records, indices, update, 
 def train_updates(config, output, device, observer, resume, stop_after_updates, *, allow_fixed_tau_change=False):
     opt, algorithm, rollout, implementation = (config[k] for k in ('optimization', 'algorithm', 'rollout', 'implementation'))
     ragged = algorithm['student_policy'] == 'ragged'
-    mask_repetitive_suffix = rollout.get('mask_repetitive_suffix', False)
+    mask_repetitive_suffix = rollout['mask_repetitive_suffix']
     distillation = config.get('distillation', {})
     student_top_k = distillation.get('student_top_k', 0)
     teacher_steering_weight = distillation.get('teacher_steering_weight', 0.0)
