@@ -2,7 +2,7 @@ import io
 import json
 from types import SimpleNamespace
 
-from ep_loop.fastpath.actor import VllmActor
+from ep_loop.fastpath.actor import VllmActor, iter_enqueued_completions
 from ep_loop.teacher_screening import read_responses, screen_candidates, teacher_passes
 
 
@@ -58,3 +58,34 @@ def test_actor_fixed_stream_accepts_out_of_order_response_indices():
         (1, {'token_ids': [2]}), (0, {'token_ids': [1]})
     ]
     assert json.loads(actor.process.stdin.getvalue()) == dict(op='generate_fixed_stream', requests=requests, logprobs=None)
+
+
+def test_vllm_stream_maps_internal_enqueue_ids_to_external_output_ids():
+    prompts = [{'prompt_token_ids': [1]}, {'prompt_token_ids': [2]}]
+    sampling = [object(), object()]
+    queued = []
+    states = {f'internal-{i}': SimpleNamespace(external_req_id=str(i)) for i in (10, 11)}
+    outputs = [
+        SimpleNamespace(request_id='11', finished=True, outputs=[
+            SimpleNamespace(token_ids=[2], finish_reason='stop')]),
+        SimpleNamespace(request_id='10', finished=True, outputs=[
+            SimpleNamespace(token_ids=[1], finish_reason='length')]),
+    ]
+
+    def enqueue(batch, params, use_tqdm):
+        queued.append((batch, params))
+        return list(states)
+
+    def step():
+        assert queued == [(prompts, sampling)]
+        return [outputs.pop(0)]
+
+    engine = SimpleNamespace(enqueue=enqueue, llm_engine=SimpleNamespace(
+        output_processor=SimpleNamespace(request_states=states),
+        has_unfinished_requests=lambda: bool(outputs),
+        step=step,
+    ))
+    assert list(iter_enqueued_completions(engine, prompts, sampling)) == [
+        (1, {'token_ids': [2], 'finish_reason': 'stop'}),
+        (0, {'token_ids': [1], 'finish_reason': 'length'}),
+    ]

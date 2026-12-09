@@ -12,7 +12,9 @@ from pathlib import Path
 import sys
 import sysconfig
 import time
-from ep_loop.fastpath.actor import align_teacher_traces, validate_weight_workers, leader_teacher_traces
+from ep_loop.fastpath.actor import (
+    align_teacher_traces, iter_enqueued_completions, leader_teacher_traces, validate_weight_workers,
+)
 from ep_loop.fastpath.speculation import ngram_speculative_config, validate_ngram_actor
 from ep_loop.repetition import REPETITION_DETECTION, vllm_repetition_detection
 
@@ -178,17 +180,8 @@ def main():
 
                             for params in sampling:
                                 params.output_kind = RequestOutputKind.FINAL_ONLY
-                            indices = {ident: index for index, ident in enumerate(
-                                engine.enqueue(prompts, sampling, use_tqdm=False))}
-                            while engine.llm_engine.has_unfinished_requests():
-                                for row in engine.llm_engine.step():
-                                    if row.finished:
-                                        completion = row.outputs[0]
-                                        emit(dict(ok=True, index=indices.pop(row.request_id), response=dict(
-                                            token_ids=list(completion.token_ids),
-                                            finish_reason=completion.finish_reason)))
-                            if indices:
-                                raise RuntimeError('vLLM finished with unanswered screening requests')
+                            for index, response in iter_enqueued_completions(engine, prompts, sampling):
+                                emit(dict(ok=True, index=index, response=response))
                             emit(dict(ok=True, done=True))
                             continue
                         before=counters()

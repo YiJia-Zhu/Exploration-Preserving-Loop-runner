@@ -36,6 +36,22 @@ def leader_teacher_traces(workers, tensor_parallel_size):
     return workers[0]
 
 
+def iter_enqueued_completions(engine, prompts, sampling):
+    llm_engine = engine.llm_engine
+    ids = engine.enqueue(prompts, sampling, use_tqdm=False)
+    states = llm_engine.output_processor.request_states
+    # enqueue() returns internal IDs. RequestOutput exposes the external ID.
+    indices = {states[ident].external_req_id: index for index, ident in enumerate(ids)}
+    while llm_engine.has_unfinished_requests():
+        for row in llm_engine.step():
+            if row.finished:
+                completion = row.outputs[0]
+                yield indices.pop(row.request_id), dict(token_ids=list(completion.token_ids),
+                                                       finish_reason=completion.finish_reason)
+    if indices:
+        raise RuntimeError('vLLM finished with unanswered screening requests')
+
+
 class VllmActor:
     def __init__(self, model, gpu, log_path, loops=4, policy='learned',
                  stop_threshold=.5, native_threshold=.9, max_model_len=17408,
