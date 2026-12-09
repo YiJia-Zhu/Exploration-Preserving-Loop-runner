@@ -52,28 +52,48 @@ class TimeBudgetTests(unittest.TestCase):
             self.assertEqual(report['complete_checkpoints'],[str(checkpoint)])
 
     @unittest.skipUnless(find_spec('verl'), 'requires verl')
-    def test_checkpoint_marker_appears_after_full_recovery_state(self):
+    def test_latest_follows_complete_verl_checkpoints_and_preserves_exports(self):
         import torch
         from ep_loop.fastpath.verl_training import save_update
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            folder = output / 'checkpoints/update_000001'
+            checkpoints = output / 'checkpoints'
+            permanent = checkpoints / 'update_000016'
+            latest = checkpoints / 'latest'
 
             def save_checkpoint(path, global_step):
-                self.assertEqual(global_step, 1)
-                self.assertFalse(folder.exists())
+                self.assertFalse((checkpoints / f'update_{global_step:06d}').exists())
                 Path(path).mkdir()
                 (Path(path) / 'optim_world_size_1_rank_0.pt').touch()
 
-            engine = SimpleNamespace(checkpoint_manager=SimpleNamespace(), save_checkpoint=Mock(side_effect=save_checkpoint))
-            save_update(engine, output, {}, 1, 'data', random.Random(42), torch.Generator(), True)
-            marker = json.loads((folder / 'checkpoint.complete.json').read_text())
+            engine = SimpleNamespace(checkpoint_manager=SimpleNamespace(), scaler=None,
+                                     save_checkpoint=Mock(side_effect=save_checkpoint))
+            rng, generator = random.Random(42), torch.Generator()
+            save_update(engine, output, {}, 16, 'data', rng, generator, True)
+            self.assertEqual(latest.resolve(), permanent)
+            marker = json.loads((latest / 'checkpoint.complete.json').read_text())
             self.assertTrue(marker['resumable'])
-            self.assertEqual(marker['completed_updates'], 1)
+            self.assertEqual(marker['completed_updates'], 16)
             self.assertIn('hf_model', engine.checkpoint_manager.checkpoint_save_contents)
             for name in ('optim_world_size_1_rank_0.pt', 'sampling_state.pt', 'run_config.json'):
-                self.assertTrue((folder / name).is_file(), name)
+                self.assertTrue((latest / name).is_file(), name)
+
+            save_update(engine, output, {}, 17, 'data', rng, generator, False)
+            previous = checkpoints / 'update_000017'
+            self.assertEqual(latest.resolve(), previous)
+            engine.save_checkpoint.side_effect = OSError('disk write failure')
+            with self.assertRaisesRegex(OSError, 'disk write failure'):
+                save_update(engine, output, {}, 18, 'data', rng, generator, False)
+            self.assertEqual(latest.resolve(), previous)
+            self.assertTrue((latest / 'checkpoint.complete.json').is_file())
+
+            engine.save_checkpoint.side_effect = save_checkpoint
+            save_update(engine, output, {}, 18, 'data', rng, generator, False)
+            self.assertEqual(latest.resolve(), checkpoints / 'update_000018')
+            self.assertTrue((permanent / 'checkpoint.complete.json').is_file())
+            self.assertFalse(previous.exists())
+            self.assertEqual(engine.checkpoint_manager.checkpoint_save_contents, ['model', 'optimizer', 'extra'])
 
 
 if __name__=='__main__':unittest.main()

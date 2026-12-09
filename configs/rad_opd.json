@@ -42,7 +42,8 @@
     "execution_mode": "hf_rad_opd",
     "rollout_backend": "vllm-rlt",
     "teacher_backend": "hf",
-    "checkpoint_layout": "split"
+    "checkpoint_layout": "split",
+    "resume_save_every_updates": 1
   },
   "distillation": {"question_filter": "all", "require_eos": false},
   "paper": {

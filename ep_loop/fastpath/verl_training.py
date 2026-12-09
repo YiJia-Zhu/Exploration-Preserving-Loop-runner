@@ -194,32 +194,40 @@ class OuroOPDEngine(FSDPEngine):
 
 def save_update(engine, output, config, update, data_identity, data_rng, generator, export_model):
     folder = output / 'checkpoints' / f'update_{update:06d}'
-    if folder.exists():
-        raise FileExistsError(folder)
-    folder.parent.mkdir(exist_ok=True)
-    contents = ['model', 'optimizer', 'extra']
-    if export_model:
-        contents.append('hf_model')
-    engine.checkpoint_manager.checkpoint_save_contents = contents
-    with TemporaryDirectory(prefix=f'.{folder.name}-', dir=folder.parent) as temporary:
-        pending = Path(temporary) / 'checkpoint'
-        engine.save_checkpoint(str(pending), global_step=update)
-        state = dict(data_rng=data_rng.getstate(), rollout_rng=generator.get_state())
-        if engine.scaler is not None:
-            state['loss_scaler'] = engine.scaler.state_dict()
-        torch.save(state, pending / 'sampling_state.pt')
-        write_json(pending / 'run_config.json', config)
-        write_json(pending / 'checkpoint.complete.json', dict(
-            completed_updates=update, world_size=1, resumable=True, training_backend='verl',
-            config_hash=canonical_hash(config), data_identity=data_identity, exported_model=export_model,
-        ))
-        pending.rename(folder)
-    for previous in folder.parent.glob('update_*'):
-        marker = previous / 'checkpoint.complete.json'
-        if previous != folder and not previous.is_symlink() and marker.is_file():
-            info = json.loads(marker.read_text())
-            if info.get('training_backend') == 'verl' and info['completed_updates'] < update and not info['exported_model']:
-                shutil.rmtree(previous)
+    # Jobs sharing a nearly full volume can serialize temporary checkpoint writes.
+    lock_path = os.environ.get('EP_LOOP_CHECKPOINT_WRITE_LOCK')
+    with (Path(lock_path).open('a') if lock_path else nullcontext()) as lock:
+        if lock is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if folder.exists():
+            raise FileExistsError(folder)
+        folder.parent.mkdir(exist_ok=True)
+        contents = ['model', 'optimizer', 'extra']
+        if export_model:
+            contents.append('hf_model')
+        engine.checkpoint_manager.checkpoint_save_contents = contents
+        with TemporaryDirectory(prefix=f'.{folder.name}-', dir=folder.parent) as temporary:
+            pending = Path(temporary) / 'checkpoint'
+            engine.save_checkpoint(str(pending), global_step=update)
+            state = dict(data_rng=data_rng.getstate(), rollout_rng=generator.get_state())
+            if engine.scaler is not None:
+                state['loss_scaler'] = engine.scaler.state_dict()
+            torch.save(state, pending / 'sampling_state.pt')
+            write_json(pending / 'run_config.json', config)
+            write_json(pending / 'checkpoint.complete.json', dict(
+                completed_updates=update, world_size=1, resumable=True, training_backend='verl',
+                config_hash=canonical_hash(config), data_identity=data_identity, exported_model=export_model,
+            ))
+            latest = Path(temporary) / 'latest'
+            latest.symlink_to(folder.name, target_is_directory=True)
+            pending.rename(folder)
+            latest.replace(folder.parent / 'latest')
+        for previous in folder.parent.glob('update_*'):
+            marker = previous / 'checkpoint.complete.json'
+            if previous != folder and not previous.is_symlink() and marker.is_file():
+                info = json.loads(marker.read_text())
+                if info.get('training_backend') == 'verl' and info['completed_updates'] < update and not info['exported_model']:
+                    shutil.rmtree(previous)
 
 
 def restore_update(engine, resume, output, config, data_identity, data_rng, generator, *, allow_fixed_tau_change=False):
@@ -245,6 +253,7 @@ def restore_update(engine, resume, output, config, data_identity, data_rng, gene
 
 
 def train(config, output, device_name, resume=None, stop_after_updates=None, *, allow_fixed_tau_change=False):
+    resume = Path(resume).resolve() if resume is not None else None
     config = validate_training_config(config, resume=resume)
     if device_name == 'cpu' or not torch.cuda.is_available() or int(os.environ.get('WORLD_SIZE', '1')) != 1:
         raise ValueError('verl OPD requires one CUDA rank')
