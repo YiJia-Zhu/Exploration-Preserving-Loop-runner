@@ -1,4 +1,5 @@
 """The default must keep real early stopping and the full teacher distribution."""
+from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -76,6 +77,34 @@ class ExecutionModeTests(unittest.TestCase):
         resumed['data']['prompt_sampling'] = 'sequential'
         with self.assertRaisesRegex(ValueError, 'unchanged'):
             validate_resume_config(saved, resumed, 2)
+
+    def test_short_pool_sets_training_rollout_budget(self):
+        for path, expected in (
+            ('data/rad_opd/short_train.jsonl', 4096),
+            (str(ROOT / 'data/rad_opd/short_train_8k.jsonl'), 8192),
+            ('data/rad_opd/train.jsonl', 2048),
+        ):
+            with self.subTest(train_path=path):
+                config = load_config(ROOT / 'configs/rad_opd_short_steering_formal.json')
+                config['data']['train_path'] = path
+                config['rollout']['max_new_tokens'] = 2048
+                eval_limit = config['evaluation']['max_new_tokens']
+                resolved = validate_training_config(config)
+                self.assertEqual(resolved['rollout']['max_new_tokens'], expected)
+                self.assertEqual(resolved['evaluation']['max_new_tokens'], eval_limit)
+
+    def test_short_pool_resume_matches_checkpoint_rollout_budget(self):
+        original = load_config(ROOT / 'configs/rad_opd_short_steering_formal.json')
+        original['data']['train_path'] = 'data/rad_opd/short_train_8k.jsonl'
+        for saved_limit in (4096, 8192):
+            with self.subTest(saved_limit=saved_limit), TemporaryDirectory() as directory:
+                saved = deepcopy(original)
+                saved['rollout']['max_new_tokens'] = saved_limit
+                checkpoint = Path(directory) / 'run_config.json'
+                checkpoint.write_text(json.dumps(saved))
+                resumed = validate_training_config(deepcopy(original), resume=directory)
+                self.assertEqual(resumed['rollout']['max_new_tokens'], saved_limit)
+                validate_resume_config(saved, resumed, 2)
 
     def test_fast_evaluator_default_delegates_before_loading_vllm(self):
         from scripts.evaluate_fastpath import main

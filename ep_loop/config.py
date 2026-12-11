@@ -5,6 +5,7 @@ import json
 import math
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "configs/default.json"
+SHORT_POOL_ROLLOUT_LIMITS = {"short_train.jsonl": 4096, "short_train_8k.jsonl": 8192}
 
 
 def project_relative_path(path, root):
@@ -258,6 +259,11 @@ def validate_training_config(config, *, resume=None):
 
     saved = json.loads((Path(resume) / 'run_config.json').read_text()) if resume is not None else None
     data = config['data']
+    if train_path := data.get('train_path'):
+        limit = SHORT_POOL_ROLLOUT_LIMITS.get(Path(train_path).name)
+        # Keep legacy checkpoints resumable with their original rollout budget.
+        if limit is not None and (saved is None or saved['rollout']['max_new_tokens'] == limit):
+            config['rollout']['max_new_tokens'] = limit
     if 'prompt_sampling' not in data:
         sampling = SEQUENTIAL_PROMPT_SAMPLING
         if saved is not None:
