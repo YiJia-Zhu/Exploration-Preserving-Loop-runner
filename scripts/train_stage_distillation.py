@@ -1,6 +1,7 @@
 """Train adaptive-distill or fixed-distill with the single-GPU verl engine."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -35,7 +36,10 @@ def main():
             paths["Resume checkpoint"] = args.resume
         for name, path in paths.items():
             resolved = path.resolve()
-            if not resolved.is_relative_to(root):
+            shared_root = os.environ.get("RUNNER_MODEL_ROOT") if name == "Model" else None
+            shared_model = (shared_root and Path(os.path.abspath(path)).is_relative_to(root / "models")
+                            and resolved.is_relative_to(Path(shared_root).resolve()))
+            if not (resolved.is_relative_to(root) or shared_model):
                 parser.error(f"{name} must be inside {root}: {resolved}")
     config = validate_training_config(config, resume=args.resume)
     if args.show_config or args.check_assets:
