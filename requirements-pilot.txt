@@ -1,12 +1,9 @@
-# Install Torch/CUDA separately. The reference runtime uses Python 3.10 and torch 2.8.0+cu128.
 transformers==4.57.1
 accelerate==1.10.1
 tokenizers==0.22.2
 huggingface_hub==0.36.2
 safetensors==0.8.0
-# Shared with verl v0.8.0, which requires NumPy < 2.
 numpy==1.26.4
 tqdm==4.68.4
-# Read the pinned DAPO/AIME parquet source files during data preparation.
 pyarrow==25.0.0
 tensorboard==2.20.0

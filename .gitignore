@@ -2,9 +2,11 @@
 /data/
 /models/
 /audit/
-/ep_loop_envs/
-/ep_loop_runs/
+/runtime_envs/
+/*_envs/
+/*_runs/
 /runs/
+/ckpts/
 /checkpoints/
 /logs/
 .venv/
