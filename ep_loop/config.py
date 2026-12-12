@@ -46,23 +46,23 @@ def load_config(path, seen=()):
     return config
 
 
-def validate_rad_opd(config):
+def validate_replay_distillation(config):
     a = config["algorithm"]
     if (config["model"]["family"] != "ouro"
             or a["teacher_endpoint"] != "fixed" or a["teacher_max_loops"] != 4
             or a["stage_selection"] != "endpoint" or a.get("stop_loss_weight") != 0):
-        raise ValueError("RAD-OPD requires Ouro, a dense four-loop endpoint teacher and zero gate loss")
+        raise ValueError("adaptive-distill requires Ouro, a dense four-loop endpoint teacher and zero gate loss")
     if not config["rollout"]["use_cache"] or not config["evaluation"].get("use_cache", True):
-        raise ValueError("RAD-OPD requires a KV cache for rollout and evaluation")
+        raise ValueError("adaptive-distill requires a KV cache for rollout and evaluation")
     if config["evaluation"].get("student_policy", "ragged") not in {"ragged", "fixed"}:
-        raise ValueError("RAD-OPD evaluation supports ragged and fixed policies")
+        raise ValueError("adaptive-distill evaluation supports ragged and fixed policies")
     if config.get("distillation", {}).get("question_filter", "all") != "all":
-        raise ValueError("The RAD-OPD MVP retains all questions and rollout responses")
+        raise ValueError("The adaptive-distill MVP retains all questions and rollout responses")
     if type(a.get("rad_detach_reused_kv", False)) is not bool:
         raise ValueError("rad_detach_reused_kv must be a boolean")
     tau = a.get("rad_tau")
     if not isinstance(tau, dict):
-        raise ValueError("RAD-OPD requires a threshold mixture object")
+        raise ValueError("adaptive-distill requires a threshold mixture object")
     valid_threshold = lambda value: type(value) in (int, float) and 0 < value <= 1
     initial = tau.get("initial_thresholds", [])
     if not isinstance(initial, list) or not all(map(valid_threshold, initial)):
@@ -80,20 +80,20 @@ def validate_rad_opd(config):
             or not isinstance(low, list) or len(low) != 2 or not all(map(valid_threshold, low)) or low[0] > low[1]
             or not isinstance(anchors, list) or not anchors or not all(map(valid_threshold, anchors))
             or (fixed is not None and not valid_threshold(fixed))):
-        raise ValueError("Invalid RAD-OPD threshold mixture")
+        raise ValueError("Invalid adaptive-distill threshold mixture")
     thresholds = config["evaluation"].get("ragged_thresholds", [])
     if (not isinstance(thresholds, list) or not thresholds or not all(map(valid_threshold, thresholds))
             or len(set(thresholds)) != len(thresholds)):
-        raise ValueError("Provide distinct RAD-OPD evaluation thresholds in (0, 1]")
+        raise ValueError("Provide distinct adaptive-distill evaluation thresholds in (0, 1]")
     budgets = config["evaluation"].get("budget_slices", [])
     if (not isinstance(budgets, list) or not budgets or any(type(cap) is not int or cap < 1 for cap in budgets)
             or budgets != sorted(set(budgets)) or budgets[-1] != config["evaluation"]["max_new_tokens"]):
-        raise ValueError("RAD-OPD budget slices must increase to the evaluation generation cap")
+        raise ValueError("adaptive-distill budget slices must increase to the evaluation generation cap")
 
 
 def validate_config(config):
     from .data import RANDOM_PROMPT_SAMPLING, SEQUENTIAL_PROMPT_SAMPLING
-    from .execution import HF_RAD_OPD, HF_SHARED, HF_TRAIN_MODES, VLLM_FIXED, validate_execution
+    from .execution import HF_REPLAY_DISTILLATION, HF_SHARED, HF_TRAIN_MODES, VLLM_FIXED, validate_execution
     mode = validate_execution(config)
     from .fastpath.speculation import rollout_ngram_enabled
     rollout_ngram_enabled(config)
@@ -148,11 +148,11 @@ def validate_config(config):
     teacher_backend=config['implementation'].get('teacher_backend','hf')
     if teacher_backend not in {'hf','vllm'}:raise ValueError('Unknown teacher backend')
     rlt_rollout = config['implementation'].get('rollout_backend') == 'vllm-rlt'
-    if teacher_backend=='vllm' and (family!='ouro' or mode not in {VLLM_FIXED, HF_RAD_OPD}):
-        raise ValueError('The vLLM teacher requires Ouro with vllm_fixed or RAD-OPD')
-    if (mode == HF_RAD_OPD and config['implementation'].get('training_backend') != 'verl'
+    if teacher_backend=='vllm' and (family!='ouro' or mode not in {VLLM_FIXED, HF_REPLAY_DISTILLATION}):
+        raise ValueError('The vLLM teacher requires Ouro with vllm_fixed or adaptive-distill')
+    if (mode == HF_REPLAY_DISTILLATION and config['implementation'].get('training_backend') != 'verl'
             and rlt_rollout != (teacher_backend == 'vllm')):
-        raise ValueError('Accelerated RAD-OPD pairs vllm-rlt rollout with a vllm teacher')
+        raise ValueError('Accelerated adaptive-distill pairs vllm-rlt rollout with a vllm teacher')
     if type(config['implementation'].get('phase_offload',False)) is not bool:
         raise ValueError('phase_offload must be boolean')
     hf_batch=config['implementation'].get('hf_rollout_batch_size',1)
@@ -183,10 +183,10 @@ def validate_config(config):
     elif a["stage_selection"].startswith("threshold"):
         raise ValueError("Threshold-only phase counts require a learned dynamic student")
     if policy == "ragged":
-        validate_rad_opd(config)
+        validate_replay_distillation(config)
     offline = d.get("rad_offline_responses")
     if offline is not None and (policy != "ragged" or not isinstance(offline, str) or not offline.strip()):
-        raise ValueError("data.rad_offline_responses requires a RAD-OPD JSONL path")
+        raise ValueError("data.rad_offline_responses requires a adaptive-distill JSONL path")
     if rlt_rollout and offline is not None:
         raise ValueError('vLLM-RLT rollout requires online responses')
     if (not math.isfinite(a["exit_threshold"]) or a["exit_threshold"] <= 0
@@ -200,7 +200,7 @@ def validate_config(config):
     seeds = r.get("sample_seeds")
     if seeds is not None:
         if mode not in HF_TRAIN_MODES or mode == HF_SHARED or offline is not None:
-            raise ValueError("rollout.sample_seeds requires online PyTorch or RAD-OPD generation")
+            raise ValueError("rollout.sample_seeds requires online PyTorch or adaptive-distill generation")
         if (not isinstance(seeds, list) or len(seeds) != r["responses_per_prompt"]
                 or any(type(seed) is not int or not 0 <= seed < 2**63 for seed in seeds)
                 or len(set(seeds)) != len(seeds)):
@@ -255,7 +255,7 @@ def validate_config(config):
 def validate_training_config(config, *, resume=None):
     """Validate the runnable verl methods while preserving old evaluation configs."""
     from .data import RANDOM_PROMPT_SAMPLING, SEQUENTIAL_PROMPT_SAMPLING
-    from .execution import HF_RAD_OPD, VLLM_FIXED, execution_mode
+    from .execution import HF_REPLAY_DISTILLATION, VLLM_FIXED, execution_mode
 
     saved = json.loads((Path(resume) / 'run_config.json').read_text()) if resume is not None else None
     data = config['data']
@@ -274,7 +274,7 @@ def validate_training_config(config, *, resume=None):
     mode = execution_mode(config)
     route = (mode, algorithm.get('student_policy', 'fixed'), implementation.get('rollout_backend'))
     if (implementation.get('training_backend') != 'verl'
-            or route not in {(VLLM_FIXED, 'fixed', 'vllm'), (HF_RAD_OPD, 'ragged', 'vllm-rlt')}
+            or route not in {(VLLM_FIXED, 'fixed', 'vllm'), (HF_REPLAY_DISTILLATION, 'ragged', 'vllm-rlt')}
             or config['model']['family'] != 'ouro'
             or algorithm['teacher_endpoint'] != 'fixed' or algorithm['teacher_max_loops'] != 4
             or algorithm['stage_selection'] != 'endpoint' or algorithm['teacher_update'] != 'frozen'
@@ -285,7 +285,7 @@ def validate_training_config(config, *, resume=None):
             or config.get('distillation', {}).get('question_filter', 'all') != 'all'
             or config.get('distillation', {}).get('require_eos', False)):
         raise ValueError(
-            'Training uses verl with configs/loopopd.json or configs/rad_opd.json. '
+            'Training uses verl with configs/fixed_distill.json or configs/adaptive_distill.json. '
             'Use a pre-screened JSONL to filter questions.'
         )
     opt = config['optimization']
@@ -293,7 +293,7 @@ def validate_training_config(config, *, resume=None):
     student_precision = opt.get('student_mixed_precision', teacher_precision)
     if teacher_precision not in ('bf16', 'none'):
         raise ValueError('verl OPD teacher precision must be bf16 or none (FP32)')
-    student_precisions = ('bf16', 'none', 'fp16') if mode == HF_RAD_OPD else ('bf16', 'none')
+    student_precisions = ('bf16', 'none', 'fp16') if mode == HF_REPLAY_DISTILLATION else ('bf16', 'none')
     if student_precision not in student_precisions:
         raise ValueError(f'verl OPD student precision must be one of {student_precisions} for {mode}')
     rollout = config['rollout']

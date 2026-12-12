@@ -70,7 +70,7 @@ def validate_resume_config(saved, current, completed, *, allow_fixed_tau_change=
         new_tau = new_algorithm.get('rad_tau', {}).get('fixed')
         if (old_algorithm.get('student_policy') != 'ragged' or new_algorithm.get('student_policy') != 'ragged'
                 or not all(type(tau) in (int, float) and 0 < tau <= 1 for tau in (old_tau, new_tau))):
-            raise ValueError('Changing fixed tau on resume requires two fixed-threshold RAD-OPD configs')
+            raise ValueError('Changing fixed tau on resume requires two fixed-threshold adaptive-distill configs')
         old_algorithm['rad_tau']['fixed'] = new_tau
     if old != new:
         raise ValueError('Resume requires unchanged model, data, sampling, optimizer and algorithm settings')

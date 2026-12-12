@@ -48,7 +48,7 @@ def generate(backend, input_ids, loops, max_new_tokens, temperature, top_p,
         if ignore_eos:
             raise ValueError("Forced trajectories use their recorded EOS boundaries")
         if endpoint != "ragged" or not 1 <= len(forced_token_ids) <= max_new_tokens:
-            raise ValueError("A forced RAD-OPD trajectory must fit the generation budget")
+            raise ValueError("A forced adaptive-distill trajectory must fit the generation budget")
         eos_ids = backend.stop_token_ids
         if (any(type(token) is not int or not 0 <= token < backend.model.config.vocab_size
                 for token in forced_token_ids)

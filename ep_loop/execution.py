@@ -7,13 +7,13 @@ VLLM_FIXED = 'vllm_fixed'
 HF_ADAPTIVE = 'hf_adaptive'
 HYBRID = 'hybrid'
 HF_SHARED = 'hf_shared'
-HF_RAD_OPD = 'hf_rad_opd'
+HF_REPLAY_DISTILLATION = 'hf_rad_opd'
 HF_RAGGED_AWARE = 'hf_ragged_aware'
 HF_RLTT = 'hf_rltt'
-MODES = (HF_DYNAMIC, HF_ADAPTIVE, HYBRID, HF_SHARED, HF_RAD_OPD, HF_RAGGED_AWARE, HF_RLTT,
+MODES = (HF_DYNAMIC, HF_ADAPTIVE, HYBRID, HF_SHARED, HF_REPLAY_DISTILLATION, HF_RAGGED_AWARE, HF_RLTT,
          VLLM_TOP20, HF_TOP20, VLLM_FIXED)
 VLLM_MODES = (VLLM_TOP20, VLLM_FIXED)
-HF_TRAIN_MODES = (HF_DYNAMIC, HF_ADAPTIVE, HYBRID, HF_SHARED, HF_RAD_OPD, HF_RLTT)
+HF_TRAIN_MODES = (HF_DYNAMIC, HF_ADAPTIVE, HYBRID, HF_SHARED, HF_REPLAY_DISTILLATION, HF_RLTT)
 VLLM_EVAL_MODES = (*VLLM_MODES, HYBRID)
 
 
@@ -47,10 +47,10 @@ def validate_execution(config):
             raise ValueError('RLTT requires Ouro, full-depth vLLM-RLT rollouts, and a Ragged KV evaluation')
         return mode
     backend = 'vllm' if mode in VLLM_MODES else 'hf'
-    allowed_rollout = {'hf', 'vllm-rlt'} if mode == HF_RAD_OPD else {backend}
+    allowed_rollout = {'hf', 'vllm-rlt'} if mode == HF_REPLAY_DISTILLATION else {backend}
     if implementation.get('rollout_backend', backend) not in allowed_rollout:
-        if mode == HF_RAD_OPD:
-            raise ValueError('RAD-OPD rollout_backend must be hf or vllm-rlt')
+        if mode == HF_REPLAY_DISTILLATION:
+            raise ValueError('adaptive-distill rollout_backend must be hf or vllm-rlt')
         raise ValueError(f'{mode} requires rollout_backend={backend}')
     if mode in {*HF_TRAIN_MODES, VLLM_FIXED}:
         if algorithm.get('teacher_top_k') is not None or algorithm.get('teacher_distribution', 'full_vocab') != 'full_vocab':
@@ -59,7 +59,7 @@ def validate_execution(config):
         if algorithm.get('teacher_top_k') != 20 or algorithm.get('teacher_distribution') != 'top20_original_mass_uniform_tail':
             raise ValueError(f'{mode} requires explicit teacher_top_k=20 and top20 distribution metadata')
     policy=algorithm.get('student_policy','fixed')
-    if (mode == HF_RAD_OPD) != (policy == 'ragged'):
+    if (mode == HF_REPLAY_DISTILLATION) != (policy == 'ragged'):
         raise ValueError('ragged training requires execution_mode=hf_rad_opd and student_policy=ragged')
     if mode==HF_SHARED:
         if (config['model']['family']!='ouro' or policy!='fixed' or

@@ -106,7 +106,7 @@ def main():
     source_format = Path(config['data']['train_path']).suffix
     if (algorithm['student_policy'] != 'fixed' or algorithm['student_loops'] != 2
             or source_format not in {'.jsonl', '.parquet'}):
-        parser.error('Use DAPO Parquet or candidate JSONL and the fixed two-loop LoopOPD config')
+        parser.error('Use DAPO Parquet or candidate JSONL and the fixed two-loop fixed-distill config')
 
     os.environ.setdefault('HF_HUB_OFFLINE', '1')
     os.environ.setdefault('VLLM_NO_USAGE_STATS', '1')

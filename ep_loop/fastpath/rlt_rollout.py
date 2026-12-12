@@ -1,4 +1,4 @@
-"""Generate one RAD-OPD update from a snapshot of the current student."""
+"""Generate one adaptive-distill update from a snapshot of the current student."""
 from pathlib import Path
 import time
 
@@ -7,12 +7,12 @@ import torch
 from ep_loop.config import student_budget, student_rlt_dtype
 from ep_loop.gpu_resources import record_gpu_memory
 from ep_loop.inference import GeneratedResponse
-from ep_loop.ragged import sample_training_threshold
+from ep_loop.ragged import select_training_threshold
 from ep_loop.repetition import REPETITION_FINISH_REASON
 from .rlt_actor import RltActor
 
 
-def generate_rlt_rollouts(student, snapshot, config, records, update, generator, output, gpu, observer):
+def generate_rollout_batch(student, snapshot, config, records, update, generator, output, gpu, observer):
     rollout = config['rollout']
     loops = student_budget(config)
     samples = rollout['responses_per_prompt']
@@ -27,7 +27,7 @@ def generate_rlt_rollouts(student, snapshot, config, records, update, generator,
     jobs, requests = [], []
     for record in records:
         for sample in range(samples):
-            threshold = sample_training_threshold(config['algorithm']['rad_tau'], config['seed'],
+            threshold = select_training_threshold(config['algorithm']['rad_tau'], config['seed'],
                                                   record['problem_sha256'], update, sample=sample)
             seed = seeds[len(jobs)]
             jobs.append((record['id'], sample, seed))
@@ -44,7 +44,7 @@ def generate_rlt_rollouts(student, snapshot, config, records, update, generator,
             dtype=student_rlt_dtype(config))
     with actor:
         if actor.runtime['kv_layout'] != 'last_exited' or actor.runtime['executed_loops'] != loops:
-            raise RuntimeError('Unexpected RAD-OPD rollout KV layout or prefill depth')
+            raise RuntimeError('Unexpected adaptive-distill rollout KV layout or prefill depth')
         record_gpu_memory(observer, update+1, 'rlt_model_load', 'after')
         observer.event('rlt_rollout_runtime', echo=True, update=update+1,
                        weight_version=update, runtime=actor.runtime)

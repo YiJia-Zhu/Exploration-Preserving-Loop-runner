@@ -76,7 +76,7 @@ def main():
             if args.dtype == 'float32':
                 torch.set_float32_matmul_precision('highest')
             source, revision, values = resolve_model_config(args.model)
-            # RAD-OPD records its rollout policy in the Hugging Face checkpoint.
+            # adaptive-distill records its rollout policy in the Hugging Face checkpoint.
             if values.get('model_type') == 'ouro' and values.get('ep_loop_student_policy') == 'ragged':
                 values.pop('ep_loop_student_policy')
             config = ModelConfig.from_dict(values)

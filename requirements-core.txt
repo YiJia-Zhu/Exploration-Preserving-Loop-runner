@@ -1,4 +1,4 @@
-# Unified RAD-OPD, vLLM-RLT v0.2.0 and verl v0.8.0 environment.
+# Unified adaptive-distill, vLLM-RLT v0.2.0 and verl v0.8.0 environment.
 # Use uv's --torch-backend cu128 and install the pinned external checkouts.
 -r requirements-stage.txt
 torch==2.8.0+cu128

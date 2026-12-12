@@ -3,8 +3,8 @@ set -euo pipefail
 
 # 按命令行给出的顺序训练，每个方法完成后评测其最终权重。
 declare -A METHOD_CONFIGS=(
-    [LoopOPD]=configs/loopopd.json
-    [RAD-OPD]=configs/rad_opd_top16.json
+    [fixed-distill]=configs/fixed_distill.json
+    [adaptive-distill]=configs/default.json
     [RA]=configs/ragged_aware.json
     [RLTT]=configs/rltt.json
 )
@@ -21,33 +21,38 @@ screen=0
 quick=0
 for arg in "$@"; do
     case "$arg" in
-        LoopOPD|RAD-OPD|RA|RLTT) methods+=("$arg") ;;
+        fixed-distill|adaptive-distill|RA|RLTT) methods+=("$arg") ;;
         --dry-run) dry_run=1 ;;
         --screen) screen=1 ;;
         --quick) quick=1 ;;
         *)
-            printf '用法  bash scripts/baselines.sh [LoopOPD] [RAD-OPD] [RA] [RLTT] [--screen] [--quick] [--dry-run]\n' >&2
+            printf '用法  bash scripts/baselines.sh [fixed-distill] [adaptive-distill] [RA] [RLTT] [--screen] [--quick] [--dry-run]\n' >&2
             exit 2 ;;
     esac
 done
 if (( ${#methods[@]} == 0 )); then
     if (( quick )); then
-        methods=(RAD-OPD)
+        methods=(adaptive-distill)
     else
-        methods=(LoopOPD)
+        methods=(fixed-distill)
     fi
 fi
-if (( screen )) && [[ " ${methods[*]} " != *" LoopOPD "* ]]; then
-    printf '%s\n' '--screen 仅用于 LoopOPD' >&2
+if (( screen )) && [[ " ${methods[*]} " != *" fixed-distill "* ]]; then
+    printf '%s\n' '--screen 仅用于 fixed-distill' >&2
     exit 2
 fi
-if (( quick )) && [[ " ${methods[*]} " != *" RAD-OPD "* ]]; then
-    printf '%s\n' '--quick 仅用于 RAD-OPD' >&2
+if (( quick )) && [[ " ${methods[*]} " != *" adaptive-distill "* ]]; then
+    printf '%s\n' '--quick 仅用于 adaptive-distill' >&2
     exit 2
 fi
 
-repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd -- "$repo_root"
+BASELINE_RUN_ROOT=$(realpath -m -- "$BASELINE_RUN_ROOT")
+if [[ "$BASELINE_RUN_ROOT" != "$repo_root" && "$BASELINE_RUN_ROOT" != "$repo_root/"* ]]; then
+    printf '实验输出目录必须位于 %s 内：%s\n' "$repo_root" "$BASELINE_RUN_ROOT" >&2
+    exit 2
+fi
 if [[ -x "$BASELINE_CUDA_TOOLKIT/bin/nvcc" ]]; then
     export CUDA_HOME="$BASELINE_CUDA_TOOLKIT"
     export CUDA_PATH="$CUDA_HOME"
@@ -60,14 +65,14 @@ fi
 for method in "${methods[@]}"; do
     screen_method=0
     template=${METHOD_CONFIGS[$method]}
-    if (( screen )) && [[ $method == LoopOPD ]]; then
+    if (( screen )) && [[ $method == fixed-distill ]]; then
         screen_method=1
     fi
-    if [[ $method == RAD-OPD ]]; then
+    if [[ $method == adaptive-distill ]]; then
         if (( quick )); then
-            template=configs/rad_opd_quick.json
+            template=configs/adaptive_distill_quick.json
         else
-            template=${BASELINE_RAD_OPD_CONFIG:-$template}
+            template=${BASELINE_ADAPTIVE_CONFIG:-$template}
         fi
     elif [[ $method == RA ]]; then
         template=${BASELINE_RA_CONFIG:-$template}
@@ -149,7 +154,7 @@ PY
     checkpoint="$checkpoint_dir/huggingface"
     if (( screen_method )); then
         screen_config="$output/screen_config.json"
-        screen_command=("$TRAIN_PYTHON" -u scripts/screen_loopopd_data.py --config "$screen_config"
+        screen_command=("$TRAIN_PYTHON" -u scripts/screen_fixed_candidates.py --config "$screen_config"
             --output "$output/screening" --train-config "$launch_config" --gpu "$BASELINE_GPU")
         printf 'CUDA_VISIBLE_DEVICES=%q ' "$BASELINE_GPU"
         printf '%q ' "${screen_command[@]}"
@@ -165,7 +170,7 @@ PY
     train_command=("$TRAIN_PYTHON" -u "$train_script"
         --config "$launch_config" --output "$output" --device cuda)
     eval_command=("$TRAIN_PYTHON" -u)
-    if [[ $method == LoopOPD ]]; then
+    if [[ $method == fixed-distill ]]; then
         eval_command+=(scripts/evaluate_fastpath.py --backend vllm --gpus "$BASELINE_GPU")
     else
         eval_command+=(scripts/evaluate_stage_distillation.py --vllm-rlt --write-token-ids)

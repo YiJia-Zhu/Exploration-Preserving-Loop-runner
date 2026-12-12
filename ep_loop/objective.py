@@ -51,11 +51,11 @@ class DistillationObjective(nn.Module):
         slots = a["student_max_loops"] if dynamic or ragged else a["student_loops"]
         if ragged:
             if rollout_depths is None:
-                raise ValueError("RAD-OPD requires the actual rollout depth at each predictor position")
+                raise ValueError("adaptive-distill requires the actual rollout depth at each predictor position")
             rollout_depths = torch.as_tensor(rollout_depths, device=response_ids.device, dtype=torch.long).reshape(-1)
             if (rollout_depths.numel() != n or ((rollout_depths < 1) | (rollout_depths > slots)).any()
                     or rollout_depths[0] != slots):
-                raise ValueError("RAD-OPD depths must match the response and start with full-depth prefill")
+                raise ValueError("adaptive-distill depths must match the response and start with full-depth prefill")
         signal = a.get('boundary_signal','js')
         probe_changes = None
         probe_cost = dict(token_loops=0,coda_token_positions=0,forwards=0,positions=0)

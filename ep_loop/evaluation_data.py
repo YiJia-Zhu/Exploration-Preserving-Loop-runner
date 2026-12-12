@@ -77,7 +77,7 @@ def benchmark_math_metrics(records, correctness):
     return {name:math_metrics(group) for name,group in groups.items()}
 
 
-def rad_pass_metrics(correctness):
+def sequence_pass_metrics(correctness):
     """Mean per-problem pass@1 and the standard without-replacement pass@4."""
     counts = [(len(samples), sum(samples)) for samples in correctness.values()]
     pass_one = sum(correct/total for total,correct in counts)/len(counts)

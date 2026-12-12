@@ -218,7 +218,7 @@ and the original cached fixed-depth baseline remain on the author's path.
         dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(self.mixed_precision)
         if self.device.type == "cuda" and dtype is not None:
             # Separate contexts prevent no_grad teacher casts from masking
-            # gradients through the same shared weights in D-LoopOPD.
+            # gradients through the same shared weights in D-fixed-distill.
             return torch.autocast("cuda", dtype=dtype,
                                   cache_enabled=getattr(self, "_generation_cast_cache", False))
         return nullcontext()

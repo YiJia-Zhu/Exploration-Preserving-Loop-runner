@@ -1,4 +1,4 @@
-"""Evaluate a trained policy, RAD-OPD Phase 0, or explicit fixed baselines."""
+"""Evaluate a trained policy, adaptive-distill Phase 0, or explicit fixed baselines."""
 import argparse
 from contextlib import ExitStack, closing
 from itertools import chain, groupby
@@ -181,10 +181,10 @@ def main():
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--device', default='cuda')
     p.add_argument('--loops', type=int, action='append', help='Explicit fixed-depth evaluation ablation')
-    p.add_argument('--threshold', type=float, action='append', help='RAD-OPD threshold; repeat to scan')
+    p.add_argument('--threshold', type=float, action='append', help='adaptive-distill threshold; repeat to scan')
     p.add_argument('--phase-zero', action='store_true',
                    help='Compare fixed loops and 原生 Ouro KV (vLLM) with Ragged KV (vLLM-RLT)')
-    p.add_argument('--vllm-rlt', action='store_true', help='Evaluate a RAD-OPD checkpoint with vLLM-RLT')
+    p.add_argument('--vllm-rlt', action='store_true', help='Evaluate a adaptive-distill checkpoint with vLLM-RLT')
     p.add_argument('--rlt-dtype', choices=('bfloat16', 'float16', 'float32'),
                    help='Weight and KV dtype for --vllm-rlt')
     p.add_argument('--skip-native', action='store_true',
@@ -227,7 +227,7 @@ def evaluate(args, p, observer):
     from ep_loop.inference import integer_answer, math_metrics
     from ep_loop.reproducibility import execution_provenance, sample_seed, seed_everything
     from ep_loop.evaluation_data import (load_evaluation_records, evaluation_verifier,
-        benchmark_math_metrics, rad_pass_metrics, ouro_evaluation_group)
+        benchmark_math_metrics, sequence_pass_metrics, ouro_evaluation_group)
     from ep_loop.cpu_runtime import configure_cpu_threads
     observer.event('cpu_runtime', echo=True, num_threads=configure_cpu_threads())
     config = load_config(args.config)
@@ -236,13 +236,13 @@ def evaluate(args, p, observer):
         config = smoke_config(config)
     validate_config(config)
     policy = config['evaluation'].get('student_policy',config['algorithm'].get('student_policy', 'fixed'))
-    rad_eval = config['algorithm'].get('student_policy') == 'ragged'
-    if (args.phase_zero or args.threshold) and (not rad_eval or args.loops):
-        p.error('--phase-zero/--threshold require the RAD-OPD config and no --loops override')
+    adaptive_eval = config['algorithm'].get('student_policy') == 'ragged'
+    if (args.phase_zero or args.threshold) and (not adaptive_eval or args.loops):
+        p.error('--phase-zero/--threshold require the adaptive-distill config and no --loops override')
     if args.phase_zero and args.checkpoint is not None:
         p.error('--phase-zero evaluates the original model from the config')
-    if args.vllm_rlt and (not rad_eval or policy != 'ragged' or args.checkpoint is None or args.loops or args.phase_zero):
-        p.error('--vllm-rlt requires a RAD-OPD checkpoint and Ragged KV evaluation')
+    if args.vllm_rlt and (not adaptive_eval or policy != 'ragged' or args.checkpoint is None or args.loops or args.phase_zero):
+        p.error('--vllm-rlt requires a adaptive-distill checkpoint and Ragged KV evaluation')
     accelerated = args.phase_zero or args.vllm_rlt
     if accelerated and (args.smoke or torch.device(args.device).type != 'cuda'):
         p.error('--phase-zero and --vllm-rlt require CUDA')
@@ -276,7 +276,7 @@ def evaluate(args, p, observer):
     if args.samples_per_problem is not None:
         if args.samples_per_problem < 1: p.error('--samples-per-problem must be positive')
         settings['samples_per_problem'] = args.samples_per_problem
-    if rad_eval:
+    if adaptive_eval:
         budgets = sorted({min(n, settings['max_new_tokens']) for n in settings['budget_slices']})
         settings.update(budget_slices=budgets, phase_zero=args.phase_zero)
     if args.vllm_rlt:
@@ -284,10 +284,10 @@ def evaluate(args, p, observer):
     if accelerated:
         args.rlt_dtype = args.rlt_dtype or (student_rlt_dtype(config) if args.vllm_rlt else 'bfloat16')
         settings['rlt_dtype'] = args.rlt_dtype
-    if rad_eval and not args.loops and (policy == 'ragged' or args.phase_zero):
+    if adaptive_eval and not args.loops and (policy == 'ragged' or args.phase_zero):
         thresholds = args.threshold or settings['ragged_thresholds']
         if not all(0 < t <= 1 for t in thresholds) or len(set(thresholds)) != len(thresholds):
-            p.error('RAD-OPD thresholds must be distinct and in (0, 1]')
+            p.error('adaptive-distill thresholds must be distinct and in (0, 1]')
         settings['ragged_thresholds'] = thresholds
         depth = student_budget(config)
         modes = [('ragged', depth, tau) for tau in thresholds]
@@ -339,14 +339,14 @@ def evaluate(args, p, observer):
             modes, pending, args, config, directory, max_model_len, gpu, observer)))
         for mode, backend, engine in engines:
             endpoint, loops, threshold = mode
-            experiment_group = ouro_evaluation_group(endpoint, loops) if rad_eval else None
+            experiment_group = ouro_evaluation_group(endpoint, loops) if adaptive_eval else None
             mode_span = observer.start('evaluation_mode', echo=True, backend=engine,
                                        policy=endpoint, loops=loops, exit_threshold=threshold,
                                        experiment_group=experiment_group)
             correctness = {record['id']: [] for record in records}
             depths, selected_depths, seconds, token_loops = [], [], [], 0
             backfill_token_loops, coda_token_positions = 0, 0
-            if rad_eval:
+            if adaptive_eval:
                 sliced = {cap: {record['id']: [] for record in records} for cap in budgets}
                 output_tokens = truncated = repetition_stops = 0
                 decode_tokens = decode_loops = decode_readout_loops = depth_one = 0
@@ -374,7 +374,7 @@ def evaluate(args, p, observer):
                 if settings.get('suite') == 'math500':
                     extra.update(problem=record['problem'], messages=record['messages'],
                                  reference_answer=record['answer'])
-                if rad_eval:
+                if adaptive_eval:
                     decode_depths = response.execution_depths[1:]
                     output_tokens += len(response.token_ids)
                     truncated += response.finish_reason == 'length'
@@ -426,9 +426,9 @@ def evaluate(args, p, observer):
                 max_depth_fraction=depths.count(loops)/len(depths),executed_token_loops=token_loops,
                 backfill_token_loops=backfill_token_loops,coda_token_positions=coda_token_positions,
                 generation_seconds_sum=sum(seconds),mean_response_seconds=sum(seconds)/len(seconds))
-            if rad_eval:
+            if adaptive_eval:
                 summaries[name].update(
-                    **rad_pass_metrics(correctness), experiment_group=experiment_group,
+                    **sequence_pass_metrics(correctness), experiment_group=experiment_group,
                     exit_threshold=threshold, max_loops=loops,
                     mean_decode_depth=decode_loops/decode_tokens if decode_tokens else None,
                     mean_decode_readout_depth=decode_readout_loops/decode_tokens if decode_tokens else None,
@@ -437,7 +437,7 @@ def evaluate(args, p, observer):
                     repetition_stopped_responses=repetition_stops, repetition_stop_rate=repetition_stops/len(seconds),
                     mean_executed_token_loops=token_loops/len(seconds),
                     mean_physical_kv_token_slots=(sum(physical_slots)/len(physical_slots) if physical_slots else None),
-                    budget_slices={cap: rad_pass_metrics(scores) for cap, scores in sliced.items()})
+                    budget_slices={cap: sequence_pass_metrics(scores) for cap, scores in sliced.items()})
             observer.finish(mode_span, metrics=summaries[name])
         report = dict(settings=settings,results=summaries,verifier=verifier,smoke=args.smoke,
             experiment=config.get('experiment',{}),

@@ -36,8 +36,8 @@ class VllmTeacher:
             raise ValueError('The vLLM teacher requires frozen/current Ouro weights')
         self.student=student
         self.current=config['algorithm']['teacher_update']=='current'
-        # D-LoopOPD shares the live head; the objective stops target gradients.
-        # Only LoopOPD retains an INITIAL frozen head. Neither allocates a
+        # D-fixed-distill shares the live head; the objective stops target gradients.
+        # Only fixed-distill retains an INITIAL frozen head. Neither allocates a
         # second HF backbone or changes the student's requires_grad flags.
         self.model=(student.model.lm_head if self.current else
                     copy.deepcopy(student.model.lm_head).cpu().eval().requires_grad_(False))

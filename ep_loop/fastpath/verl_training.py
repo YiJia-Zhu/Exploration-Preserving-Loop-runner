@@ -1,4 +1,4 @@
-"""Train Ouro LoopOPD and RAD-OPD with verl FSDP and external rollouts."""
+"""Train Ouro fixed-distill and adaptive-distill with verl FSDP and external rollouts."""
 from contextlib import nullcontext
 import fcntl
 from functools import partial
@@ -30,12 +30,12 @@ from ep_loop.cpu_runtime import configure_cpu_threads
 from ep_loop.data import SEQUENTIAL_PROMPT_SAMPLING, canonical_hash, prepare_training_records, sample_rollout_indices
 from ep_loop.observability import RunLogger, append_jsonl, write_json
 from ep_loop.ouro import OuroBackend, load_ouro
-from ep_loop.ragged import replay_trace, sample_training_threshold
+from ep_loop.ragged import replay_trace, select_training_threshold
 from ep_loop.reproducibility import rank_seed, seed_everything
 from ep_loop.repetition import REPETITION_FINISH_REASON, first_repetition_start
 
 from .checkpoints import checkpoint_due
-from .rlt_rollout import generate_rlt_rollouts
+from .rlt_rollout import generate_rollout_batch
 from .rollout import RolloutBatcher
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -143,7 +143,7 @@ def student_topk_reverse_kl(student, teacher_readout, student_states, teacher_st
     return loss
 
 
-def opd_forward(model, input_ids, teacher_states, exit_depths, readout, *, loops, precision, detach_reused):
+def distillation_forward(model, input_ids, teacher_states, exit_depths, readout, *, loops, precision, detach_reused):
     student = OuroBackend(model, precision)
     first = input_ids.shape[1] - len(teacher_states)
     if exit_depths is None:
@@ -153,7 +153,7 @@ def opd_forward(model, input_ids, teacher_states, exit_depths, readout, *, loops
     return readout(student, trace.states[-1], teacher_states)
 
 
-class OuroOPDEngine(FSDPEngine):
+class OuroDistillationEngine(FSDPEngine):
     """Use verl microbatching and updates with an Ouro-specific loss forward."""
 
     def __init__(self, *args, config):
@@ -168,7 +168,7 @@ class OuroOPDEngine(FSDPEngine):
             model.model.early_exit_gate.requires_grad_(False)
             model.config.ep_loop_student_policy = 'ragged'
         model.forward = MethodType(partial(
-            opd_forward, loops=student_budget(self.opd_config),
+            distillation_forward, loops=student_budget(self.opd_config),
             precision=opt.get('student_mixed_precision', opt['mixed_precision']),
             detach_reused=algorithm.get('rad_detach_reused_kv', False),
         ), model)
@@ -297,11 +297,11 @@ def collect_samples(engine, student, batcher, config, records, indices, update, 
     with TemporaryDirectory(prefix='.rlt_weights-', dir=output) as snapshot:
         with observer.stage('inference_weights_save', echo=True, update=update+1, weight_version=update):
             engine.module.module.save_pretrained(snapshot, state_dict=engine.module.state_dict())
-        responses = generate_rlt_rollouts(student, snapshot, config, selected, update, generator, output, gpu, observer)
+        responses = generate_rollout_batch(student, snapshot, config, selected, update, generator, output, gpu, observer)
     samples = []
     for (record, sample), (ident, index, response, _) in zip(pairs, responses, strict=True):
         if (record['id'], sample) != (ident, index):
-            raise RuntimeError('RAD-OPD rollout order mismatch')
+            raise RuntimeError('adaptive-distill rollout order mismatch')
         samples.append((record, sample, response))
     return samples
 
@@ -326,7 +326,7 @@ def train_updates(config, output, device, observer, resume, stop_after_updates, 
             enable_gradient_checkpointing=opt['gradient_checkpointing'],
             override_config=dict(attn_implementation='sdpa', model_config=dict(total_ut_steps=student_loops)),
         )
-        engine = OuroOPDEngine(
+        engine = OuroDistillationEngine(
             model, FSDPEngineConfig(
                 fsdp_size=1, model_dtype='fp32', use_orig_params=True,
                 use_remove_padding=False, use_torch_compile=False,
@@ -471,7 +471,7 @@ def train_updates(config, output, device, observer, resume, stop_after_updates, 
                             student_exit_depths=response.exit_depths, executed_token_loops=response.executed_token_loops,
                         )
                         if ragged:
-                            entry['exit_threshold'] = sample_training_threshold(
+                            entry['exit_threshold'] = select_training_threshold(
                                 algorithm['rad_tau'], config['seed'], record['problem_sha256'], update, sample=sample)
                         if mask_repetitive_suffix:
                             start = repetition_starts.get((record['id'], sample))

@@ -1,4 +1,4 @@
-"""Ouro RAD-OPD rollout and differentiable replay."""
+"""Ouro adaptive-distill rollout and differentiable replay."""
 import random
 import weakref
 
@@ -10,7 +10,7 @@ from .ouro import LoopTrace
 from .reproducibility import sample_seed
 
 
-def sample_training_threshold(settings, seed, problem_hash, update, *, sample=None):
+def select_training_threshold(settings, seed, problem_hash, update, *, sample=None):
     """Resolve a configured per-response or per-question training threshold."""
     per_rollout = settings.get("per_rollout")
     if per_rollout is not None:

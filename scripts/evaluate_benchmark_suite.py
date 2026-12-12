@@ -1,4 +1,4 @@
-"""Evaluate the RAD-OPD benchmark suite using a local vLLM API or vLLM-RLT."""
+"""Evaluate the adaptive-distill benchmark suite using a local vLLM API or vLLM-RLT."""
 import argparse
 import ast
 import asyncio
@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from ep_loop.data import normalize_record, prompt_ids, read_jsonl
-from ep_loop.evaluation_data import evaluation_verifier, rad_pass_metrics
+from ep_loop.evaluation_data import evaluation_verifier, sequence_pass_metrics
 from ep_loop.gpu_resources import gpu_status, require_idle_gpus
 from ep_loop.inference import integer_answer, last_boxed, verify_integer_response
 from ep_loop.repetition import REPETITION_DETECTION
@@ -387,7 +387,7 @@ def score_mode(folder, questions, sandbox):
             stream.write(json.dumps(score, ensure_ascii=False) + "\n")
     pending.replace(folder / "scores.jsonl")
     summary = {name: dict(questions=len(rows), responses=sum(map(len, rows.values())),
-                          **rad_pass_metrics(rows), **counts[name])
+                          **sequence_pass_metrics(rows), **counts[name])
                for name, rows in sorted(by_benchmark.items())}
     (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({folder.name: summary}, indent=2), flush=True)
@@ -513,7 +513,7 @@ def infer_mode(args, mode, mode_out, questions, jobs, settings, checkpoint, toke
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, help="Hugging Face Ouro checkpoint or its parent directory")
-    parser.add_argument("--data", type=Path, default=ROOT / "data/rad_opd_benchmarks")
+    parser.add_argument("--data", type=Path, default=ROOT / "data/benchmarks")
     parser.add_argument("--output", type=Path, required=True, help="Run directory. Reuse it to resume the same run.")
     parser.add_argument("--phase", choices=("all", "prepare", "infer", "score"), default="all",
                         help="Prepare, generate, and score by default. Score needs only saved run files.")

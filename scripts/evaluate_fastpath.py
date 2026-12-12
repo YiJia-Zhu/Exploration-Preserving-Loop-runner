@@ -55,7 +55,7 @@ def main():
         os.execve(sys.executable,command,{**os.environ,'CUDA_VISIBLE_DEVICES':devices[0]})
         return
     if args.phase_zero or args.threshold or args.max_new_tokens is not None or args.write_token_ids:
-        p.error('RAD-OPD evaluation options require the HF evaluator')
+        p.error('adaptive-distill evaluation options require the HF evaluator')
     if args.smoke or args.device!='cuda':p.error('vLLM evaluation requires CUDA; use HF training modes for CPU smoke checks')
     from transformers import AutoTokenizer
     from ep_loop.data import prompt_ids

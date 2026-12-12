@@ -1,1 +1,1 @@
-"""Experiment entry points for Exploration-Preserving-Loop."""
+"""Experiment entry points for training runtime."""

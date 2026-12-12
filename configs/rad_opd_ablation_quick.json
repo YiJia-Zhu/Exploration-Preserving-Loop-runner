@@ -1,8 +1,0 @@
-{
-  "extends": "rad_opd_sequential.json",
-  "run_name": "rad_opd_ablation_quick",
-  "optimization": {
-    "updates": 2,
-    "learning_rate": 1e-5
-  }
-}
