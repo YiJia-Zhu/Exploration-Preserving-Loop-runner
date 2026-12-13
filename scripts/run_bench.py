@@ -210,20 +210,20 @@ async def evaluate_api(jobs, questions, pending, response_path, url, server, set
         raise RuntimeError(f"vLLM saved {counts.total()} of {len(pending)} expected responses")
 
 
-def eval_dyn_worker(jobs, questions, pending, response_path, gpus, settings, checkpoint, tokenizer, eager):
+def eval_dyn_worker(jobs, questions, pending, response_path, gpus, settings, checkpoint, tokenizer, eager,
+                    *, grow_to=None, claim_idle=None):
     from rtcore.engine.dyn_rpc import DynWorkerClient
 
     updates = queue.Queue()
     stop = Event()
-    pending_set = set(pending)
-    shards = [[key for index, key in enumerate(jobs)
-               if index % len(gpus) == rank and key in pending_set] for rank in range(len(gpus))]
+    wave = RAGGED_SLOTS * 3
+    batches = queue.Queue()
+    for offset in range(0, len(pending), wave):
+        batches.put(pending[offset:offset + wave])
     started = time.monotonic()
 
-    def worker(gpu, shard):
+    def worker(gpu):
         try:
-            if not shard:
-                return
             log = response_path.parent / f"gpu{gpu['index']}.eng.log"
             with DynWorkerClient.from_release(checkpoint, gpu["uuid"], log, loops=4,
                     max_model_len=settings["max_model_len"], dtype=settings["dtype"],
@@ -232,11 +232,11 @@ def eval_dyn_worker(jobs, questions, pending, response_path, gpus, settings, che
                 if actor.runtime["kv_layout"] != "last_exited":
                     raise RuntimeError("vLLM-RLT did not report LAST_EXITED")
                 updates.put(("ready", gpu["index"]))
-                wave = RAGGED_SLOTS * 3
-                for offset in range(0, len(shard), wave):
-                    if stop.is_set():
+                while not stop.is_set():
+                    try:
+                        batch = batches.get_nowait()
+                    except queue.Empty:
                         return
-                    batch = shard[offset:offset + wave]
                     requests = [dict(input_ids=questions[ident]["encoded"], seed=jobs[(ident, sample)],
                                 max_new_tokens=settings["max_new_tokens"], min_loops=1,
                                 exit_threshold=settings["exit_threshold"], temperature=settings["temperature"],
@@ -260,14 +260,25 @@ def eval_dyn_worker(jobs, questions, pending, response_path, gpus, settings, che
         finally:
             updates.put(("done", gpu["index"]))
 
-    active = len(gpus)
+    limit = grow_to or len(gpus)
+    active = min(len(gpus), batches.qsize())
     counts = Counter()
     errors = []
-    with ThreadPoolExecutor(max_workers=active) as pool, response_path.open("a", encoding="utf-8", buffering=1) as stream:
-        workers = [pool.submit(worker, gpu, shard) for gpu, shard in zip(gpus, shards)]
+    with ThreadPoolExecutor(max_workers=limit) as pool, response_path.open("a", encoding="utf-8", buffering=1) as stream:
+        workers = [pool.submit(worker, gpu) for gpu in gpus[:active]]
+        next_check = time.monotonic() + 30
         try:
             while active:
-                event, value = updates.get()
+                if claim_idle and len(workers) < limit and not batches.empty() and not stop.is_set():
+                    if time.monotonic() >= next_check:
+                        next_check = time.monotonic() + 30
+                        for gpu in claim_idle(min(batches.qsize(), limit-len(workers))):
+                            workers.append(pool.submit(worker, gpu))
+                            active += 1
+                try:
+                    event, value = updates.get(timeout=30)
+                except queue.Empty:
+                    continue
                 if event == "done":
                     active -= 1
                 elif event == "error":
@@ -483,6 +494,30 @@ def launch_vllm(vllm_bin, checkpoint, mode_out, settings, gpus):
                     engine.wait()
 
 
+def claim_extra_gpus(indices, locks, count, folder):
+
+    visible = set(select_gpus(None))
+    for gpu in gpu_status(timeout=10):
+        index = gpu["index"]
+        if count <= 0:
+            return
+        if index not in visible or index in indices or gpu["processes"] or gpu["memory_used_MiB"] > 64:
+            continue
+        lock = Path(f"/tmp/rt-gpu-{index}.lock").open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            device, = require_idle_gpus([index])
+        except (BlockingIOError, RuntimeError):
+            lock.close()
+            continue
+        locks.enter_context(lock)
+        indices.append(index)
+        count -= 1
+        with (folder / "runs_meta.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(dict(joined_unix=time.time(), gpus=[device])) + "\n")
+        yield device
+
+
 def infer_mode(args, mode, mode_out, questions, jobs, settings, checkpoint, tokenizer):
     save_snapshot(mode_out / "eval_cfg.json", json.dumps(settings, indent=2) + "\n")
     response_path = mode_out / "pred.jsonl"
@@ -493,6 +528,8 @@ def infer_mode(args, mode, mode_out, questions, jobs, settings, checkpoint, toke
         return
 
     indices = select_gpus(args.gpus)
+    if args.grow_to is not None and len(indices) > args.grow_to:
+        raise ValueError("Initial GPU count exceeds --grow-to")
     with ExitStack() as locks:
         for index in sorted(indices, key=int):
             lock = locks.enter_context(Path(f"/tmp/rt-gpu-{index}.lock").open("a"))
@@ -502,8 +539,12 @@ def infer_mode(args, mode, mode_out, questions, jobs, settings, checkpoint, toke
             record = dict(started_unix=time.time(), gpus=gpus, checkpoint=str(checkpoint), pending=len(pending))
             stream.write(json.dumps(record) + "\n")
         if mode == "p2":
+            def claim_idle(count):
+                return claim_extra_gpus(indices, locks, count, mode_out)
+
             eval_dyn_worker(jobs, questions, pending, response_path, gpus, settings, checkpoint,
-                            tokenizer, settings["eager"])
+                            tokenizer, settings["eager"], grow_to=args.grow_to,
+                            claim_idle=claim_idle if args.grow_to else None)
         else:
             with launch_vllm(args.vllm_bin, checkpoint, mode_out, settings, gpus) as (url, engine):
                 asyncio.run(evaluate_api(jobs, questions, pending, response_path, url, engine, settings, len(gpus)))
@@ -520,6 +561,7 @@ def arguments():
                         help="The default suite excludes MATH-500.")
     parser.add_argument("--modes", nargs="+", choices=tuple(MODES), default=tuple(MODES))
     parser.add_argument("--gpus", help="Comma-separated GPU indices or full UUIDs. Defaults to CUDA_VISIBLE_DEVICES or all GPUs.")
+    parser.add_argument("--grow-to", type=int, help="Allow idle visible GPUs to join this dynamic run, up to this total.")
     parser.add_argument("--vllm-bin", type=Path, default=Path(os.environ.get("RT_VLLM_ENV") or (ROOT / "runtime_envs/vllm026")) / "bin/vllm")
     parser.add_argument("--seed", type=int, default=42, help="Root seed for all per-question rollout seeds")
     parser.add_argument("--max-new-tokens", type=int, default=8192)
@@ -527,6 +569,8 @@ def arguments():
     parser.add_argument("--rlt-dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--eager", action="store_true", help="Disable CUDA Graphs for both backends.")
     args = parser.parse_args()
+    if args.grow_to is not None and (args.grow_to < 1 or not args.gpus or args.modes != ["p2"]):
+        parser.error("--grow-to requires a positive limit, explicit --gpus and only dynamic mode")
     if args.phase in {"all", "infer"} and args.checkpoint is None:
         parser.error("--checkpoint is required for inference")
     if args.max_new_tokens < 1 or not 0 <= args.dyn_threshold <= 1 or not 0 <= args.seed < (1 << 63):

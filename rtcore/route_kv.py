@@ -182,12 +182,15 @@ def run_route_decode(backend, ids, loops, threshold, cache=None):
                      exits=torch.full_like(ids, len(states)), executed_token_loops=length * len(states))
 
 
-def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_reused=False):
+def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_reused=False, full_kv=False):
 
     backbone = _backbone(backend, inputs, loops)
     depths = torch.cat((inputs.new_full((first,), loops), rollout_depths)).reshape(1, -1)
     if depths.shape != inputs.shape:
         raise ValueError("Replay depths must align with the consumed tokens")
+    if full_kv:
+
+        depths = torch.full_like(depths, loops)
     positions = torch.arange(inputs.shape[1], device=inputs.device)
     use_checkpoint = torch.is_grad_enabled() and backend.model.is_gradient_checkpointing
     with backend.autocast():
