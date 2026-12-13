@@ -57,7 +57,7 @@ class ServeWorkerClient:
                  memory_fraction=.7, eager=False, sleep=False, teacher_trace=False,
                  python_bin=None, attention_backend=None, max_logprobs=None,
                  max_num_seqs=None, tensor_parallel_size=1, rollout_ngram=False,
-                 prefix_caching=False):
+                 prefix_caching=False, dtype=None):
         from .draft_cfg import validate_ngram_actor
         validate_ngram_actor(rollout_ngram, policy, teacher_trace)
         if max_num_seqs is not None and (type(max_num_seqs) is not int or max_num_seqs<1):
@@ -77,6 +77,7 @@ class ServeWorkerClient:
         if eager:command+=['--eager']
         if sleep:command+=['--sleep']
         if teacher_trace:command+=['--teacher-trace']
+        if dtype is not None:command+=['--dtype',dtype]
         if attention_backend:command+=['--attention-backend',attention_backend]
         if max_logprobs is not None:command+=['--max-logprobs',str(max_logprobs)]
         if max_num_seqs is not None:command+=['--max-num-seqs',str(max_num_seqs)]

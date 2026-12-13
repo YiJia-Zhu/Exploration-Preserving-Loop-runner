@@ -23,6 +23,8 @@ def main():
     p.add_argument('--data',type=Path,required=True)
     p.add_argument('--gpus',default='2,3')
     p.add_argument('--backend',choices=['vllm','vllm-rlt'])
+    p.add_argument('--vllm-dtype',choices=('bfloat16','float16','float32'),
+                   help='Model and KV dtype for official vLLM (default: bfloat16)')
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--samples-per-problem',type=int)
     p.add_argument('--loops',action='append',type=int)
@@ -39,7 +41,10 @@ def main():
     if backend not in {'vllm','vllm-rlt'}:p.error(f'Unknown evaluation backend: {backend}')
     devices=args.gpus.split(',')
     if len(set(devices))!=len(devices) or any(not gpu.isdecimal() for gpu in devices):raise ValueError('Distinct numeric GPU IDs required')
-    if execution_mode(config) not in VLLM_EVAL_MODES:
+    vllm_mode=execution_mode(config) in VLLM_EVAL_MODES
+    if args.vllm_dtype and (backend!='vllm' or not vllm_mode):
+        p.error('--vllm-dtype requires the official vLLM evaluation route')
+    if not vllm_mode:
         if backend=='vllm-rlt':p.error('vLLM-RLT requires fixed-depth Ouro evaluation')
         command=[sys.executable,'-u',str(Path(__file__).with_name('run_eval.py')),
                  '--config',args.config,'--data',str(args.data),'--output',str(args.output),'--device',args.device]
@@ -72,6 +77,8 @@ def main():
     if args.output.exists():raise FileExistsError(args.output)
     settings=dict(config['evaluation'])
     settings['repetition_detection']=REPETITION_DETECTION
+    if backend=='vllm':
+        settings['vllm_dtype']=args.vllm_dtype or 'bfloat16'
     if backend=='vllm-rlt':
         for key in ('rlt_max_num_seqs','rlt_max_num_batched_tokens','rlt_prefill_chunk_size'):
             if key in settings and (type(settings[key]) is not int or settings[key] < 1):
@@ -144,6 +151,7 @@ def main():
                                 python_bin=config['implementation'].get('vllm_python_bin'),
                                 tensor_parallel_size=tensor_parallel_size,
                                 attention_backend=config['implementation'].get('vllm_attention_backend'),
+                                dtype=args.vllm_dtype,
                                 **({'max_num_seqs':config['implementation']['vllm_max_num_seqs']}
                                    if config['implementation'].get('vllm_max_num_seqs') else {}))
                             cache_policy='vllm_fixed_depth' if endpoint=='fixed' else 'vllm_fixed_k_gate_readout'
