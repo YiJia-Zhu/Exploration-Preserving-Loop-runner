@@ -49,6 +49,7 @@ def main():
     parser.add_argument('--max-num-batched-tokens', type=int)
     parser.add_argument('--prefill-chunk-size', type=int)
     parser.add_argument('--kv-block-size', type=int)
+    parser.add_argument('--kv-cache-memory-bytes', type=int)
     parser.add_argument('--dtype', choices=('bfloat16', 'float16', 'float32'), default='bfloat16')
     parser.add_argument('--attention-backend', default='triton')
     parser.add_argument('--eager', action='store_true')
@@ -96,6 +97,8 @@ def main():
                 if getattr(args, name) is not None
             })
             cache_options = {} if args.kv_block_size is None else {'block_size': args.kv_block_size}
+            if args.kv_cache_memory_bytes is not None:
+                cache_options['kv_cache_memory_bytes'] = args.kv_cache_memory_bytes
             cache_config = CacheConfig(
                 layout='last_exited', gpu_memory_utilization=0.9,
                 enable_prefix_caching=args.enable_prefix_caching, **cache_options)
@@ -121,6 +124,7 @@ def main():
             attention_backend=args.attention_backend, async_scheduling=args.async_scheduling,
             kv_layout=cache_config.layout, torch_version=torch.__version__, cuda_version=torch.version.cuda,
             gpu_memory_utilization=cache_config.gpu_memory_utilization,
+            kv_cache_memory_bytes=args.kv_cache_memory_bytes,
             cuda_graphs=not args.eager,
             enable_prefix_caching=args.enable_prefix_caching,
             max_num_seqs=effective.max_num_seqs,
