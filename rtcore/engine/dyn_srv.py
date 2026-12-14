@@ -30,6 +30,30 @@ def install_repetition_stop(scheduler, min_tokens_by_id):
     scheduler._record_token = record_with_repetition
 
 
+def install_prefix_replay(scheduler, prefixes):
+
+    should_exit, record = scheduler._should_exit, scheduler._record_token
+
+    def choose_depth(request):
+        prefix = prefixes.get(request.request_id)
+        i = len(request.generated_token_ids)
+        if prefix and i < len(prefix["tokens"]):
+            return request.loops_done >= prefix["depths"][i]
+        return should_exit(request)
+
+    def commit(request, token, depth):
+        prefix = prefixes.get(request.request_id)
+        i = len(request.generated_token_ids)
+        if prefix and i < len(prefix["tokens"]):
+            if depth != prefix["depths"][i] or request.input_token_tensor is not None:
+                raise RuntimeError("Saved path disagrees with synchronous execution")
+            token = prefix["tokens"][i]
+        return record(request, token, depth)
+
+    scheduler._should_exit = choose_depth
+    scheduler._record_token = commit
+
+
 def execution_token_loops(output, params, prefill_loops):
     depths = output.exit_depths
     if (not depths or len(depths) != len(output.token_ids) or depths[0] != prefill_loops
@@ -114,6 +138,9 @@ def main():
             )
             min_tokens_by_id = {}
             install_repetition_stop(engine.scheduler, min_tokens_by_id)
+            prefixes = {}
+            if not args.async_scheduling:
+                install_prefix_replay(engine.scheduler, prefixes)
         effective = engine.scheduler.config
         runtime = dict(
             ready=True, executed_loops=args.loops, backend='vllm-rlt',
@@ -149,8 +176,19 @@ def main():
             first_token_times = {}
             params_by_id = {}
             min_tokens_by_id.clear()
+            prefixes.clear()
             with redirect_stdout(sys.stderr):
                 for index, request in enumerate(message['requests']):
+                    prefix = request.get('saved_prefix')
+                    if prefix is not None:
+                        ids, depths = prefix["tokens"], prefix["depths"]
+                        if (args.async_scheduling or not 0 < len(ids) == len(depths) < request['max_new_tokens']
+                                or depths[0] != args.loops
+                                or any(type(d) is not int or not request.get('min_loops', args.loops) <= d <= args.loops
+                                       for d in depths)
+                                or any(type(t) is not int or not 0 <= t < config.vocab_size for t in ids)):
+                            raise ValueError("Invalid saved synchronous decode prefix")
+                        prefixes[str(index)] = prefix
                     if len(request['input_ids']) + request['max_new_tokens'] > args.max_model_len:
                         raise ValueError('Request exceeds the evaluation context limit')
                     stop_options = {'ignore_eos': True} if request.get('ignore_eos') else {}
@@ -172,6 +210,12 @@ def main():
                         if not output.finished:
                             continue
                         ids = output.token_ids
+                        saved = prefixes.get(output.request_id)
+                        if saved:
+                            size = len(saved['tokens'])
+                            if (list(ids[:size]) != saved['tokens'] or
+                                    list(output.exit_depths[:size]) != saved['depths']):
+                                raise RuntimeError("Saved decode prefix changed")
                         token_loops = execution_token_loops(output, params_by_id[output.request_id], args.loops)
                         first_token = first_token_times.get(output.request_id)
                         timing = (dict(time_to_first_token_seconds=first_token,
