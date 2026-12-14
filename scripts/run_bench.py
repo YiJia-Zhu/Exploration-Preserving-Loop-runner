@@ -44,6 +44,7 @@ DATASETS = {
     "MATH-500": ("MATH-500/test.jsonl", 500),
 }
 DEFAULT_BENCHMARKS = tuple(name for name in DATASETS if name != "MATH-500")
+BENCHMARK_LIMITS = {name: 8192 if name in ("MATH-500", "HumanEval") else 16384 for name in DATASETS}
 FOUR_SAMPLES = frozenset(("AIME2024", "AIME2025", "AIME2026", "AMC23"))
 INTEGER_TASKS = FOUR_SAMPLES | {"BeyondAIME"}
 MODES = {"p1": 2, "p2": 4, "p3": 4}
@@ -121,14 +122,23 @@ def rollout_jobs(questions, samples, base_seed):
             for ident, q in questions.items() for sample in range(samples[q["benchmark"]])}
 
 
-def completed_responses(path, jobs, maximum):
+def generation_limit(settings, benchmark):
+    limits = settings.get("max_new_tokens_by_benchmark")
+    return limits[benchmark] if limits is not None else settings["max_new_tokens"]
+
+
+def completed_responses(path, jobs, settings, questions):
     with path.open("a+b") as stream:
         stream.seek(0)
         completed = read_responses(stream)
     for key, row in completed.items():
         if jobs.get(key) != row["sampling_seed"]:
             raise ValueError(f"Unexpected response or sampling seed in {path}: {key}")
-        if len(row["token_ids"]) != row["response_tokens"] or not 0 < row["response_tokens"] <= maximum:
+        benchmark = questions[key[0]]["benchmark"]
+        if row["benchmark"] != benchmark:
+            raise ValueError(f"Unexpected benchmark in {path}: {key}")
+        limit = generation_limit(settings, benchmark)
+        if len(row["token_ids"]) != row["response_tokens"] or not 0 < row["response_tokens"] <= limit:
             raise ValueError(f"Invalid generation length in {path}: {key}")
     return completed
 
@@ -178,14 +188,14 @@ async def evaluate_api(jobs, questions, pending, response_path, url, server, set
                     seed = jobs[key]
                     body = dict(model=MODEL_NAME, prompt=question["encoded"], n=1, seed=seed,
                                 temperature=settings["temperature"], top_p=settings["top_p"],
-                                max_tokens=settings["max_new_tokens"], stop=None,
+                                max_tokens=generation_limit(settings, question["benchmark"]), stop=None,
                                 repetition_penalty=settings["repetition_penalty"],
                                 repetition_detection=REPETITION_DETECTION,
                                 return_token_ids=True, skip_special_tokens=False)
                     result = await complete(session, url, body)
                     choice, = result["choices"]
                     tokens = choice["token_ids"]
-                    if not 0 < len(tokens) <= settings["max_new_tokens"]:
+                    if not 0 < len(tokens) <= body["max_tokens"]:
                         raise ValueError(f"Invalid completion length: {key}")
                     row = dict(id=ident, benchmark=question["benchmark"], sample=sample,
                                sampling_seed=seed, max_loops=settings["max_loops"],
@@ -238,14 +248,14 @@ def eval_dyn_worker(jobs, questions, pending, response_path, gpus, settings, che
                     except queue.Empty:
                         return
                     requests = [dict(input_ids=questions[ident]["encoded"], seed=jobs[(ident, sample)],
-                                max_new_tokens=settings["max_new_tokens"], min_loops=1,
+                                max_new_tokens=generation_limit(settings, questions[ident]["benchmark"]), min_loops=1,
                                 exit_threshold=settings["exit_threshold"], temperature=settings["temperature"],
                                 top_p=settings["top_p"]) for ident, sample in batch]
                     for index, response, elapsed in actor.iter_responses(requests):
                         ident, sample = batch[index]
                         tokens = response["token_ids"]
                         depths = response["exit_depths"]
-                        if (not 0 < len(tokens) <= settings["max_new_tokens"] or
+                        if (not 0 < len(tokens) <= requests[index]["max_new_tokens"] or
                             len(tokens) != len(depths) or depths[0] != 4):
                             raise ValueError(f"Invalid dyn-kv trace: {(ident, sample)}")
                         updates.put(("row", dict(id=ident, sample=sample, max_loops=4,
@@ -368,7 +378,7 @@ def score_mode(folder, questions, sandbox):
     if settings["questions_sha256"] != file_digest(folder.parent / "items.jsonl"):
         raise ValueError(f"{folder} was generated with different questions")
     jobs = rollout_jobs(questions, settings["samples_by_benchmark"], settings["base_seed"])
-    responses = completed_responses(folder / "pred.jsonl", jobs, settings["max_new_tokens"])
+    responses = completed_responses(folder / "pred.jsonl", jobs, settings, questions)
     if responses.keys() != jobs.keys():
         raise ValueError(f"{folder} has {len(responses)}/{len(jobs)} responses; finish inference before scoring")
     _, math_score = evaluation_verifier("math500")
@@ -521,7 +531,7 @@ def claim_extra_gpus(indices, locks, count, folder):
 def infer_mode(args, mode, mode_out, questions, jobs, settings, checkpoint, tokenizer):
     save_snapshot(mode_out / "eval_cfg.json", json.dumps(settings, indent=2) + "\n")
     response_path = mode_out / "pred.jsonl"
-    seen = completed_responses(response_path, jobs, settings["max_new_tokens"])
+    seen = completed_responses(response_path, jobs, settings, questions)
     pending = [key for key in jobs if key not in seen]
     print(f"{mode}: {len(seen)}/{len(jobs)} saved, {len(pending)} pending", flush=True)
     if not pending:
@@ -564,7 +574,10 @@ def arguments():
     parser.add_argument("--grow-to", type=int, help="Allow idle visible GPUs to join this dynamic run, up to this total.")
     parser.add_argument("--vllm-bin", type=Path, default=Path(os.environ.get("RT_VLLM_ENV") or (ROOT / "runtime_envs/vllm026")) / "bin/vllm")
     parser.add_argument("--seed", type=int, default=42, help="Root seed for all per-question rollout seeds")
-    parser.add_argument("--max-new-tokens", type=int, default=8192)
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--max-new-tokens", type=int, default=8192)
+    limits.add_argument("--benchmark-limits", action="store_true",
+                        help="Use 8192 new tokens for MATH-500 and HumanEval and 16384 for all other benchmarks.")
     parser.add_argument("--dyn-threshold", type=float, default=0.1)
     parser.add_argument("--rlt-dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--eager", action="store_true", help="Disable CUDA Graphs for both backends.")
@@ -613,6 +626,9 @@ def main():
         for question in questions.values():
             question["encoded"] = prompt_ids(tokenizer, question)
         longest_prompt = max(len(q["encoded"]) for q in questions.values())
+        if args.benchmark_limits:
+            budgets = {name: BENCHMARK_LIMITS[name] for name in args.benchmarks}
+            args.max_new_tokens = max(budgets.values())
         context = max(9216 if args.max_new_tokens == 8192 else 0, longest_prompt + args.max_new_tokens)
         if context > int(model_config["max_position_embeddings"]):
             raise ValueError(f"Required context {context} exceeds the Ouro checkpoint context limit")
@@ -623,6 +639,8 @@ def main():
                       samples_by_benchmark=samples, base_seed=args.seed, seed_scheme=SAMPLE_SEED_SCHEME,
                       temperature=1.0, top_p=0.7, repetition_penalty=1.0,
                       repetition_detection=REPETITION_DETECTION, eager=args.eager, requests=len(jobs))
+        if args.benchmark_limits:
+            common["max_new_tokens_by_benchmark"] = budgets
         for mode in args.modes:
             ragged = mode == "p2"
             settings = dict(common, max_loops=MODES[mode], dtype=args.rlt_dtype if ragged else "bfloat16",
