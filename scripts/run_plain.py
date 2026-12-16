@@ -15,6 +15,8 @@ from rtcore.gpu_info import gpu_status
 from rtcore.seeds import sample_seed
 from rtcore.dup_guard import REPETITION_DETECTION
 
+SIZES = {'bbh':(1024,4,135), 'bbh270':(1024,4,270), 'math':(8192,1,500), 'dev':(2048,1,32)}
+
 
 def digest(path):
     value=hashlib.sha256()
@@ -33,7 +35,9 @@ def run(args):
     model=args.model.resolve()
     tok=AutoTokenizer.from_pretrained(model,local_files_only=True)
     inputs=list(map(json.loads,args.data.read_text().splitlines()))
-    cap,samples,n={'bbh':(1024,4,135),'math':(8192,1,500),'dev':(2048,1,32)}[args.suite]
+    cap,samples,n=SIZES[args.suite]
+    if args.suite=='bbh270':
+        assert args.mode=='r20' and digest(args.data)=='b1b1c6a7327da8541c1abacea17985a6edc82211803bfba69844bce0e6ad19d4'
     assert len(inputs)==n and len(set(x['id'] for x in inputs))==n
     mode=args.mode
     fixed=mode in ('f2','f4')
@@ -95,7 +99,8 @@ def run(args):
         if fixed:
             stream=actor.iter_fixed_responses(reqs)
         else:
-            stream=((idx,r) for idx,r,_ in actor.iter_responses(reqs))
+            stream=((start_idx+idx,r) for start_idx in range(0,len(reqs),540)
+                    for idx,r,_ in actor.iter_responses(reqs[start_idx:start_idx+540]))
         for idx,r in stream:
             x,i,req=jobs[idx]
             tokens=r['token_ids']
@@ -127,6 +132,6 @@ if __name__=='__main__':
     p.add_argument('--gpu',default='0')
     p.add_argument('--data',type=Path,required=True)
     p.add_argument('--output',type=Path,required=True)
-    p.add_argument('--suite',choices=['bbh','math','dev'],required=True)
+    p.add_argument('--suite',choices=list(SIZES),required=True)
     p.add_argument('--mode',choices=['f2','f4','r10','r20','r30','r40'],required=True)
     run(p.parse_args())
