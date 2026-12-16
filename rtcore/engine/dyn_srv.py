@@ -225,7 +225,9 @@ def main():
                         min_loops=request.get('min_loops', args.loops), max_loops=args.loops,
                         exit_threshold=request.get('exit_threshold', 1.0), **stop_options)
                     params_by_id[str(index)] = params
-                    min_tokens_by_id[str(index)] = request.get('min_new_tokens', 0)
+
+                    min_tokens_by_id[str(index)] = (request.get('min_new_tokens', 0)
+                        if request.get('stop_on_repetition', True) else request['max_new_tokens'] + 1)
                     engine.add_request(str(index), request['input_ids'], params)
                 while engine.has_unfinished_requests():
                     for output in engine.step():
