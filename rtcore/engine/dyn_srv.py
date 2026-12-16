@@ -12,15 +12,31 @@ from rtcore.dup_guard import REPETITION_DETECTION, REPETITION_FINISH_REASON, has
 
 class RepetitionFinishReason(str, Enum):
     REPETITION = REPETITION_FINISH_REASON
+    BOUNDARY = 'boundary'
 
 
-def install_repetition_stop(scheduler, min_tokens_by_id):
+def question_boundary_width(tokens, tokenizer):
+
+    if not tokens or ':' not in (tokenizer.id_to_token(tokens[-1]) or ''):
+        return 0
+    for width in range(1, min(3, len(tokens)) + 1):
+        if '\nQ:' in tokenizer.decode(tokens[-width:], skip_special_tokens=False):
+            return width
+    return 0
+
+
+def install_repetition_stop(scheduler, min_tokens_by_id, boundaries=None):
     record_token = scheduler._record_token
 
     def record_with_repetition(request, token, depth):
         if record_token(request, token, depth):
             return True
         tokens = request.generated_token_ids
+        if boundaries and request.request_id in boundaries:
+            width = question_boundary_width(tokens, boundaries[request.request_id])
+            if width:
+                request.finish_reason = RepetitionFinishReason.BOUNDARY
+                return True
         if len(tokens) >= min_tokens_by_id[request.request_id] and has_repeating_suffix(tokens):
 
             request.finish_reason = RepetitionFinishReason.REPETITION
@@ -137,7 +153,9 @@ def main():
                     pad_to_power_of_two=args.async_scheduling),
             )
             min_tokens_by_id = {}
-            install_repetition_stop(engine.scheduler, min_tokens_by_id)
+            boundaries = {}
+            tokenizer = None
+            install_repetition_stop(engine.scheduler, min_tokens_by_id, boundaries)
             prefixes = {}
             if not args.async_scheduling:
                 install_prefix_replay(engine.scheduler, prefixes)
@@ -176,9 +194,18 @@ def main():
             first_token_times = {}
             params_by_id = {}
             min_tokens_by_id.clear()
+            boundaries.clear()
             prefixes.clear()
             with redirect_stdout(sys.stderr):
                 for index, request in enumerate(message['requests']):
+                    if request.get('stop'):
+                        if request['stop'] != ['\nQ:'] or args.async_scheduling:
+                            raise ValueError('Only synchronous question boundaries are supported')
+                        if tokenizer is None:
+                            from pathlib import Path
+                            from tokenizers import Tokenizer
+                            tokenizer = Tokenizer.from_file(str(Path(args.model) / 'tokenizer.json'))
+                        boundaries[str(index)] = tokenizer
                     prefix = request.get('saved_prefix')
                     if prefix is not None:
                         ids, depths = prefix["tokens"], prefix["depths"]
@@ -221,10 +248,13 @@ def main():
                         timing = (dict(time_to_first_token_seconds=first_token,
                                        first_to_last_token_seconds=elapsed-first_token)
                                   if first_token is not None else {})
+                        extra = {}
+                        if output.request_id in boundaries:
+                            extra['boundary_tokens'] = question_boundary_width(ids, tokenizer)
                         emit(dict(ok=True, index=int(output.request_id), seconds=elapsed,
                                   response=dict(token_ids=ids, exit_depths=output.exit_depths,
                                       finish_reason=output.finish_reason, request_timing=timing,
-                                      executed_token_loops=token_loops)))
+                                      executed_token_loops=token_loops, **extra)))
             prompt_tokens = sum(len(request['input_ids']) for request in message['requests'])
             print(json.dumps(dict(event='dyn_srv_done', seconds=time.perf_counter()-start,
                 requests=len(message['requests']), prompt_tokens=prompt_tokens,

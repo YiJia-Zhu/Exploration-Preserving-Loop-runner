@@ -165,7 +165,8 @@ def main():
                         sampling=[SamplingParams(temperature=r['temperature'],top_p=r['top_p'],
                             max_tokens=r['max_new_tokens'],seed=r['seed'],logprobs=request.get('logprobs',20),
                             min_tokens=r.get('min_new_tokens',0),ignore_eos=r.get('ignore_eos',False),
-                            detokenize=False,repetition_detection=repetition_detection) for r in request['requests']]
+                            detokenize=bool(r.get('stop')),stop=r.get('stop'),include_stop_str_in_output=True,
+                            repetition_detection=repetition_detection) for r in request['requests']]
                         prompts = [dict(prompt_token_ids=r['input_ids']) for r in request['requests']]
                         if op == 'generate_fixed_stream':
                             if not native_fixed or args.rollout_ngram:

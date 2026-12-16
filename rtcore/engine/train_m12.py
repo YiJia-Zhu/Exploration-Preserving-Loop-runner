@@ -44,10 +44,10 @@ def select_training_prefixes(generated, mask_repetitive_suffix):
     samples, lengths, repetition_starts = [], [], {}
     for item in generated:
         record, sample, response = item
-        length = len(response.token_ids)
+        length = len(response.token_ids) - response.boundary_tokens
         start = first_repetition_start(response.token_ids) if mask_repetitive_suffix else None
         if start is not None:
-            length = start
+            length = min(length, start)
             repetition_starts[record['id'], sample] = start
         if length:
             samples.append(item)
@@ -296,6 +296,8 @@ def collect_samples(engine, student, batcher, config, records, indices, update, 
     with TemporaryDirectory(prefix='.tmp_w-', dir=output) as snapshot:
         with observer.stage('inference_weights_save', echo=True, update=update+1, weight_version=update):
             engine.module.module.save_pretrained(snapshot, state_dict=engine.module.state_dict())
+            if config['rollout'].get('stop_at_question'):
+                shutil.copyfile(ROOT / config['model']['path'] / 'tokenizer.json', Path(snapshot) / 'tokenizer.json')
         responses = collect_dyn_rollouts(student, snapshot, config, selected, update, generator, output, gpu, observer)
     samples = []
     for (record, sample), (ident, index, response, _) in zip(pairs, responses, strict=True):
@@ -398,7 +400,8 @@ def train_updates(config, output, device, observer, resume, stop_after_updates, 
                 samples, loss_lengths, repetition_starts = select_training_prefixes(generated, mask_repetitive_suffix)
                 loss_tokens = sum(loss_lengths)
                 if mask_repetitive_suffix:
-                    masked_tokens = sum(len(response.token_ids) for _, _, response in generated) - loss_tokens
+                    boundary_tokens = sum(response.boundary_tokens for _, _, response in generated)
+                    masked_tokens = sum(len(response.token_ids) for _, _, response in generated) - loss_tokens - boundary_tokens
                     observer.event('rollout_repetition_mask', echo=True, update=step, rollout_batch=rollout_batch,
                                    generated_responses=len(generated), kept_responses=len(samples),
                                    masked_responses=len(repetition_starts), masked_tokens=masked_tokens,
@@ -451,7 +454,9 @@ def train_updates(config, output, device, observer, resume, stop_after_updates, 
                 if mask_repetitive_suffix:
                     row.update(generated_responses=len(generated), repetition_masked_responses=len(repetition_starts),
                                repetition_masked_tokens=masked_tokens,
-                               dropped_repetitive_responses=len(generated) - len(samples))
+                               dropped_repetitive_responses=sum(start == 0 for start in repetition_starts.values()))
+                    if rollout.get('stop_at_question'):
+                        row['boundary_masked_tokens'] = boundary_tokens
                 if ragged:
                     depth_sum = sum(sum(response.exit_depths[1:]) for _, _, response in samples)
                     decode_tokens = row['response_tokens'] - len(samples)
@@ -474,8 +479,11 @@ def train_updates(config, output, device, observer, resume, stop_after_updates, 
                                 algorithm['rad_tau'], config['seed'], record['problem_sha256'], update, sample=sample)
                         if mask_repetitive_suffix:
                             start = repetition_starts.get((record['id'], sample))
+                            size = len(response.token_ids) - response.boundary_tokens
                             entry.update(repetition_start=start, dropped_for_repetition=start == 0,
-                                         loss_tokens=len(response.token_ids) if start is None else start)
+                                         loss_tokens=size if start is None else min(start,size))
+                            if rollout.get('stop_at_question'):
+                                entry['boundary_tokens'] = response.boundary_tokens
                         append_jsonl(output / 'samples_r0.jsonl', entry)
                 append_jsonl(output / 'step_log.jsonl', row)
                 observer.event('update_metrics', echo=True, update=step, metrics=row)

@@ -195,8 +195,13 @@ def prepare_training_records(config, tokenizer, root, smoke=False, observer=None
             record = encoded_prompts.get(key)
         if record is None:
             record = normalize_record(row, index)
-            record['input_ids'] = prompt_ids(tokenizer, record, config['model']['enable_thinking'],
-                                             config['model']['repair_template_newlines'])
+            if config['data'].get('prompt_format') == 'plain':
+                if len(record['messages']) != 1 or record['messages'][0]['role'] != 'user':
+                    raise ValueError('Plain prompts require exactly one user text')
+                record['input_ids'] = tokenizer.encode(record['messages'][0]['content'], add_special_tokens=False)
+            else:
+                record['input_ids'] = prompt_ids(tokenizer, record, config['model']['enable_thinking'],
+                                                 config['model']['repair_template_newlines'])
             if encoded_prompts is not None:
                 encoded_prompts[key] = record
         if encoded_prompts is not None:

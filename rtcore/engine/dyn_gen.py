@@ -33,6 +33,8 @@ def collect_dyn_rollouts(student, snapshot, config, records, update, generator, 
             requests.append(dict(input_ids=record['input_ids'], min_loops=1, exit_threshold=threshold,
                                  max_new_tokens=cap, temperature=rollout['temperature'],
                                  top_p=rollout['top_p'], seed=seed))
+            if rollout.get('stop_at_question'):
+                requests[-1]['stop'] = ['\nQ:']
 
     responses = [None] * len(jobs)
     with observer.stage('dyn_load', echo=True, update=update+1, weight_version=update):
@@ -55,16 +57,20 @@ def collect_dyn_rollouts(student, snapshot, config, records, update, generator, 
                 ident, sample, seed = jobs[index]
                 finish = result['finish_reason']
                 stop = finish == 'stop'
+                boundary = result.get('boundary_tokens', 0)
                 token_loops = len(requests[index]['input_ids']) * loops + sum(depths[1:])
                 if (not 0 < len(tokens) == len(depths) <= cap or depths[0] != loops
                         or any(not 1 <= depth <= loops for depth in depths)
-                        or finish not in {'length', 'stop', REPETITION_FINISH_REASON}
+                        or finish not in {'length', 'stop', 'boundary', REPETITION_FINISH_REASON}
+                        or (finish == 'boundary' and (not rollout.get('stop_at_question') or not boundary))
+                        or not 0 <= boundary <= len(tokens)
                         or stop != (tokens[-1] in student.stop_token_ids)
                         or (finish == 'length' and len(tokens) != cap)
                         or result['executed_token_loops'] != token_loops):
                     raise RuntimeError(f'Invalid vLLM-RLT trajectory for {ident}/{sample}')
                 response = GeneratedResponse(tokens, depths, stop, token_loops, seconds,
-                                             execution_depths=depths, cache_policy='rlt_last_exited', finish_reason=finish)
+                                             execution_depths=depths, cache_policy='rlt_last_exited',
+                                             finish_reason=finish, boundary_tokens=boundary)
                 responses[index] = (ident, sample, response, seed)
                 observer.event('dyn_item', update=update+1, id=ident, sample=sample,
                                weight_version=update, sampling_seed=seed,

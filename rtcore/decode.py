@@ -22,6 +22,7 @@ class GeneratedResponse:
     cache_policy: str = "none"
     physical_kv_token_slots: int | None = None
     finish_reason: str | None = None
+    boundary_tokens: int = 0
 
     def __post_init__(self):
         if self.finish_reason is None:
