@@ -90,6 +90,7 @@ def main():
     parser.add_argument('--prefill-chunk-size', type=int)
     parser.add_argument('--kv-block-size', type=int)
     parser.add_argument('--kv-cache-memory-bytes', type=int)
+    parser.add_argument('--entropy-limit', type=float)
     parser.add_argument('--dtype', choices=('bfloat16', 'float16', 'float32'), default='bfloat16')
     parser.add_argument('--attention-backend', default='triton')
     parser.add_argument('--eager', action='store_true')
@@ -131,6 +132,11 @@ def main():
                 config.model_specific_config, total_ut_steps=args.loops))
             model = AutoModelForCausalLM.from_pretrained(
                 source, revision=revision, model_config=config, device='cuda:0', dtype=getattr(torch, args.dtype))
+            if args.entropy_limit is not None:
+                from rtcore.engine.score_gate import EntropyExit
+                if args.async_scheduling or args.loops != 4 or args.dtype != 'float32':
+                    raise ValueError('Entropy readout expects synchronous FP32 with four loops')
+                model.model.early_exit_gate = EntropyExit(model.lm_head, args.entropy_limit).eval()
             scheduler = SchedulerConfig(**{
                 name: getattr(args, name)
                 for name in ('max_num_seqs', 'max_num_batched_tokens', 'prefill_chunk_size')
@@ -181,6 +187,9 @@ def main():
             speculative_config=None,
             repetition_detection=REPETITION_DETECTION,
         )
+        if args.entropy_limit is not None:
+            runtime.update(entropy_limit=args.entropy_limit, entropy_units='nats',
+                           exit_rule='first_entropy_leq', entropy_distribution='full_vocab')
         print(json.dumps(dict(event='dyn_srv_ready', **runtime)), file=sys.stderr, flush=True)
         emit(runtime)
         for line in sys.stdin:
@@ -198,6 +207,10 @@ def main():
             prefixes.clear()
             with redirect_stdout(sys.stderr):
                 for index, request in enumerate(message['requests']):
+                    if args.entropy_limit is not None and (
+                            request.get('min_loops') != 1 or request.get('exit_threshold') != .5
+                            or request.get('saved_prefix') is not None):
+                        raise ValueError('Entropy readout requires binary hazards from the first decode loop')
                     if request.get('stop'):
                         if request['stop'] != ['\nQ:'] or args.async_scheduling:
                             raise ValueError('Only synchronous question boundaries are supported')
