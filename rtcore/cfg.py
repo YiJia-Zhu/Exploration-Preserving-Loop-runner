@@ -80,6 +80,14 @@ def check_cfg_m1(config):
             or not isinstance(anchors, list) or not anchors or not all(map(valid_threshold, anchors))
             or (fixed is not None and not valid_threshold(fixed))):
         raise ValueError("Invalid mode-m1 threshold mixture")
+    warmup = tau.get("warmup_per_rollout")
+    if warmup is not None:
+        if (not isinstance(warmup, list) or len(warmup) != config["rollout"]["responses_per_prompt"]
+                or any(type(value) not in (int, float) or not 0 < value <= 1 for value in warmup)):
+            raise ValueError("rad_tau.warmup_per_rollout requires one threshold in (0, 1] per response")
+        steps = tau.get("warmup_steps", 0)
+        if type(steps) is not int or steps < 0:
+            raise ValueError("rad_tau.warmup_steps must be a nonnegative integer")
     thresholds = config["evaluation"].get("ragged_thresholds", [])
     if (not isinstance(thresholds, list) or not thresholds or not all(map(valid_threshold, thresholds))
             or len(set(thresholds)) != len(thresholds)):
@@ -183,6 +191,28 @@ def validate_config(config):
         raise ValueError("Threshold-only phase counts require a learned dynamic student")
     if policy == "ragged":
         check_cfg_m1(config)
+    gate = a.get("gate_co_adapt", False)
+    if type(gate) is not bool:
+        raise ValueError("algorithm.gate_co_adapt must be boolean")
+    if gate:
+        if policy != "ragged":
+            raise ValueError("gate_co_adapt requires the ragged student policy")
+        beta, temperature = a.get("gate_cost_beta"), a.get("gate_temperature")
+        if type(beta) not in (int, float) or not math.isfinite(beta) or beta < 0:
+            raise ValueError("algorithm.gate_cost_beta must be finite and nonnegative")
+        if type(temperature) not in (int, float) or not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError("algorithm.gate_temperature must be finite and positive")
+        if a.get("gate_divergence", "js") != "js":
+            raise ValueError("Only bounded JS gate divergence is implemented")
+        kv_weight = a.get("gate_kv_weight", 0.0)
+        if type(kv_weight) not in (int, float) or not math.isfinite(kv_weight) or kv_weight < 0:
+            raise ValueError("algorithm.gate_kv_weight must be finite and nonnegative")
+        gate_lr = a.get("gate_lr")
+        if type(gate_lr) not in (int, float) or not math.isfinite(gate_lr) or gate_lr <= 0:
+            raise ValueError("algorithm.gate_lr must be finite and positive")
+        max_truncated = a.get("gate_max_truncated_tokens", 2048)
+        if type(max_truncated) is not int or max_truncated < 0:
+            raise ValueError("algorithm.gate_max_truncated_tokens must be a nonnegative integer")
     offline = d.get("rad_offline_responses")
     if offline is not None and (policy != "ragged" or not isinstance(offline, str) or not offline.strip()):
         raise ValueError("data.rad_offline_responses requires a mode-m1 JSONL path")

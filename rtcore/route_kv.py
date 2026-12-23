@@ -11,6 +11,11 @@ from .seeds import sample_seed
 
 def resolve_step_tau(settings, seed, problem_hash, update, *, sample=None):
 
+    warmup = settings.get("warmup_per_rollout")
+    if warmup is not None and update < settings.get("warmup_steps", 0):
+        if sample is None:
+            raise ValueError("A response index is required for warmup_per_rollout")
+        return warmup[sample]
     per_rollout = settings.get("per_rollout")
     if per_rollout is not None:
         if sample is None:
@@ -182,7 +187,8 @@ def run_route_decode(backend, ids, loops, threshold, cache=None):
                      exits=torch.full_like(ids, len(states)), executed_token_loops=length * len(states))
 
 
-def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_reused=False, full_kv=False):
+def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_reused=False,
+                 full_kv=False, return_all_states=False):
 
     backbone = _backbone(backend, inputs, loops)
     depths = torch.cat((inputs.new_full((first,), loops), rollout_depths)).reshape(1, -1)
@@ -198,6 +204,7 @@ def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_re
         rotary = backbone.rotary_emb(hidden, positions[None])
         previous = ()
         selected = None
+        all_states = []
         for depth in range(loops):
             live = (depths >= depth + 1)[:, None, :, None]
             keep_cache = depth + 1 < loops
@@ -209,6 +216,9 @@ def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_re
                 hidden = _run_round(backbone, hidden, positions, rotary, depth, cache)
                 previous = cache.effective if keep_cache else ()
             state = hidden[0, first:]
+            if return_all_states:
+                all_states.append(state.detach())
             selected = state if selected is None else torch.where(
                 (rollout_depths == depth + 1)[:, None], state, selected)
-    return LoopTrace((selected,), (), executed_token_loops=inputs.numel() * loops)
+    return LoopTrace((selected,), (), executed_token_loops=inputs.numel() * loops,
+                     all_states=tuple(all_states) if return_all_states else None)

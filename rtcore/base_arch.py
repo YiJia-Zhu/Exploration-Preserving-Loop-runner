@@ -61,6 +61,7 @@ class LoopTrace:
     backfill_token_loops: int = 0
     coda_token_positions: int = 0
     reused_token_loops: int = 0
+    all_states: tuple = None
 
 
 class ModelAdapter:
