@@ -15,6 +15,7 @@ from types import MethodType
 from tensordict import TensorDict
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 from torch.utils.checkpoint import checkpoint
 from verl.trainer.config import CheckpointConfig
@@ -56,20 +57,53 @@ def select_training_prefixes(generated, mask_repetitive_suffix):
     return samples, lengths, repetition_starts
 
 
+def _select_kv_align_positions(response, length, scope, max_positions):
+
+    if response.finish_reason == REPETITION_FINISH_REASON or length <= 1 or max_positions <= 0:
+        return torch.empty((0,), dtype=torch.long)
+    if scope == 'exited_d1':
+        pos = [t for t in range(1, length) if response.exit_depths[t] == 1]
+    elif scope == 'all_decode':
+        pos = list(range(1, length))
+    else:
+        raise ValueError(f'Unknown kv_align_scope: {scope}')
+    if not pos:
+        return torch.empty((0,), dtype=torch.long)
+    if len(pos) > max_positions:
+
+        indices = torch.linspace(0, len(pos) - 1, steps=max_positions).round().long().tolist()
+        pos = [pos[i] for i in indices]
+    return torch.tensor(pos, dtype=torch.long)
+
+
 @torch.no_grad()
 def build_batch(samples, teacher, loops, ragged, *, response_lengths=None, teacher_steering_weight=0.0,
-                gate_max_truncated_tokens=2048):
+                gate_max_truncated_tokens=2048, rollout_thresholds=None, gate_min_threshold=0.0,
+                kv_align_weight=0.0, kv_align_scope='all_decode', kv_align_max_positions=2048):
 
-    predictors, targets, depths, gate_enabled = [], [], [], []
+    predictors, targets, depths, gate_max_positions = [], [], [], []
+    want_kv = bool(ragged and kv_align_weight > 0.0)
+    kv_pos_list, kv_k_list, kv_v_list, kv_counts = [], [], [], []
     if response_lengths is None:
         response_lengths = [len(response.token_ids) for _, _, response in samples]
-    for (record, _, response), length in zip(samples, response_lengths, strict=True):
+    if rollout_thresholds is None:
+        rollout_thresholds = [None] * len(samples)
+    num_layers = teacher.model.config.num_hidden_layers
+    n_kv_heads = teacher.model.config.num_key_value_heads
+    head_dim = teacher.model.config.head_dim
+    for (record, _, response), length, threshold in zip(
+        samples, response_lengths, rollout_thresholds, strict=True
+    ):
         prompt, tokens = record['input_ids'], response.token_ids
         if not prompt or not 0 < length <= len(tokens):
             raise ValueError('trainer requires a nonempty prompt and a valid response prefix')
 
         ids = torch.tensor(prompt + tokens[:length - 1])
-        trace = teacher.response_trace(ids[None].to(teacher.device), loops, len(prompt) - 1)
+        kv_pos = _select_kv_align_positions(response, length, kv_align_scope, kv_align_max_positions) if want_kv else None
+        trace = teacher.response_trace(
+            ids[None].to(teacher.device), loops, len(prompt) - 1,
+            capture_last_kv_positions=kv_pos if (kv_pos is not None and kv_pos.numel() > 0) else None,
+        )
         predictors.append(ids)
         target = trace.states[-1]
         if teacher_steering_weight:
@@ -80,11 +114,30 @@ def build_batch(samples, teacher, loops, ragged, *, response_lengths=None, teach
         targets.append(target.cpu())
         if ragged:
             depths.append(torch.tensor(response.exit_depths[:length]))
+            decode_positions = max(0, length - 1)
 
 
-            gate_enabled.append(not (
-                response.finish_reason == 'length' and length > gate_max_truncated_tokens
-            ))
+            if response.finish_reason == REPETITION_FINISH_REASON:
+                max_pos = 0
+            elif threshold is not None and threshold < gate_min_threshold:
+                max_pos = 0
+            elif response.finish_reason == 'length':
+                max_pos = min(decode_positions, gate_max_truncated_tokens)
+            else:
+                max_pos = decode_positions
+            gate_max_positions.append(max_pos)
+            if want_kv:
+                if kv_pos.numel() > 0:
+                    kv_pos_list.append(kv_pos)
+                    kv_k_list.append(trace.last_kv[0])
+                    kv_v_list.append(trace.last_kv[1])
+                    kv_counts.append(int(kv_pos.numel()))
+                else:
+
+                    kv_pos_list.append(torch.zeros((1,), dtype=torch.long))
+                    kv_k_list.append(torch.zeros((1, num_layers, n_kv_heads, head_dim), dtype=torch.bfloat16))
+                    kv_v_list.append(torch.zeros((1, num_layers, n_kv_heads, head_dim), dtype=torch.bfloat16))
+                    kv_counts.append(0)
 
     lengths = torch.tensor([len(states) for states in targets])
     batch = TensorDict({
@@ -94,7 +147,13 @@ def build_batch(samples, teacher, loops, ragged, *, response_lengths=None, teach
     }, batch_size=[len(samples)])
     if ragged:
         batch['exit_depths'] = torch.nested.as_nested_tensor(depths, layout=torch.jagged)
-        batch['gate_enabled'] = torch.tensor(gate_enabled, dtype=torch.bool)
+        batch['gate_max_positions'] = torch.tensor(gate_max_positions, dtype=torch.long)
+        batch['gate_enabled'] = batch['gate_max_positions'] > 0
+        if want_kv:
+            batch['kv_align_positions'] = torch.nested.as_nested_tensor(kv_pos_list, layout=torch.jagged)
+            batch['teacher_k4'] = torch.nested.as_nested_tensor(kv_k_list, layout=torch.jagged)
+            batch['teacher_v4'] = torch.nested.as_nested_tensor(kv_v_list, layout=torch.jagged)
+            batch['kv_align_count'] = torch.tensor(kv_counts, dtype=torch.long)
     tu.assign_non_tensor(batch, use_dynamic_bsz=False, micro_batch_size_per_gpu=1,
                          batch_item_count=len(samples))
     return batch
@@ -158,18 +217,19 @@ def _bounded_js(log_p, log_q):
                   + (log_q.exp() * (log_q - log_m)).sum(-1))
 
 
-def _gate_loss(student, all_states, teacher_states, *, beta, temperature, chunk_size,
-               gate_enabled=True, max_tokens=2048):
+def _gate_grad_and_metrics(student, teacher_readout, all_states, teacher_states, *,
+                           beta, temperature, chunk_size, gate_max_positions):
 
-    if not gate_enabled or len(all_states) != 4 or all_states[0].shape[0] <= 1:
-        zero = sum((parameter.sum() for parameter in student.model.model.early_exit_gate.parameters()),
-                   torch.zeros((), device=teacher_states.device)) * 0.0
-        return zero, dict(gate_loss=0.0, gate_expected_depth=None,
-                          gate_p1=None, gate_p2=None, gate_p3=None, gate_p4=None,
-                          gate_positions=0)
+    if gate_max_positions <= 0 or all_states is None or len(all_states) != 4 or all_states[0].shape[0] <= 1:
+        return None, None, dict(gate_loss=0.0, gate_expected_depth=None,
+                                gate_p1=None, gate_p2=None, gate_p3=None, gate_p4=None,
+                                gate_positions=0)
 
-
-    stop = min(all_states[0].shape[0], max_tokens + 1)
+    stop = min(all_states[0].shape[0], int(gate_max_positions) + 1)
+    if stop <= 1:
+        return None, None, dict(gate_loss=0.0, gate_expected_depth=None,
+                                gate_p1=None, gate_p2=None, gate_p3=None, gate_p4=None,
+                                gate_positions=0)
     states = [value[1:stop].detach() for value in all_states]
     target = teacher_states[1:stop].detach()
     with torch.no_grad():
@@ -177,31 +237,37 @@ def _gate_loss(student, all_states, teacher_states, *, beta, temperature, chunk_
         costs = [[] for _ in states]
         for start in range(0, target.shape[0], chunk_size):
             end = min(target.shape[0], start + chunk_size)
-            target_log_probs = student.head(target[start:end]).log_softmax(-1)
+            target_log_probs = teacher_readout(target[start:end]).log_softmax(-1)
             for index, state in enumerate(states):
                 logits = student.head(state[start:end])
                 costs[index].append(_bounded_js(logits.log_softmax(-1), target_log_probs))
         cost = torch.stack([torch.cat(parts) for parts in costs], dim=-1)
         depths = torch.arange(1, 5, device=cost.device, dtype=cost.dtype)
         oracle = (-(cost + beta * depths) / temperature).softmax(-1)
-    gate_logits = [student.model.model.early_exit_gate(state) for state in states]
-    probabilities = exit_probabilities(gate_logits)
+    gate = student.model.model.early_exit_gate
+    with torch.enable_grad():
+        weight = gate.weight.detach().float().clone().requires_grad_(True)
+        bias = gate.bias.detach().float().clone().requires_grad_(True)
+        gate_logits = [F.linear(state.float(), weight, bias) for state in states]
+        probabilities = exit_probabilities(gate_logits)
 
-    probabilities = probabilities.transpose(0, 1).clamp_min(torch.finfo(torch.float32).tiny)
-    gate_loss = -(oracle * probabilities.log()).sum(-1).mean()
+        probabilities = probabilities.transpose(0, 1).clamp_min(torch.finfo(torch.float32).tiny)
+        gate_loss = -(oracle * probabilities.log()).sum(-1).mean()
+        grad_w, grad_b = torch.autograd.grad(gate_loss, (weight, bias))
     expected = (probabilities * depths).sum(-1).mean()
     means = probabilities.mean(0)
-    return gate_loss, dict(gate_loss=float(gate_loss.detach()),
-                           gate_expected_depth=float(expected.detach()),
-                           gate_p1=float(means[0].detach()), gate_p2=float(means[1].detach()),
-                           gate_p3=float(means[2].detach()), gate_p4=float(means[3].detach()),
-                           gate_positions=int(states[0].shape[0]))
+    return grad_w.detach(), grad_b.detach(), dict(
+        gate_loss=float(gate_loss.detach()),
+        gate_expected_depth=float(expected.detach()),
+        gate_p1=float(means[0].detach()), gate_p2=float(means[1].detach()),
+        gate_p3=float(means[2].detach()), gate_p4=float(means[3].detach()),
+        gate_positions=int(states[0].shape[0]),
+    )
 
 
 def step_forward_m12(model, input_ids, teacher_states, exit_depths, readout, *, loops, precision,
-                detach_reused, gate_co_adapt=False, gate_cost_beta=0.0,
-                gate_temperature=0.05, gate_enabled=True, gate_max_tokens=2048,
-                gate_readout_chunk_size=128):
+                detach_reused, gate_co_adapt=False, kv_align_k_weight=0.5,
+                kv_align_positions=None, teacher_k4=None, teacher_v4=None):
     student = ModelAdapter(model, precision)
     first = input_ids.shape[1] - len(teacher_states)
     if exit_depths is None:
@@ -209,15 +275,15 @@ def step_forward_m12(model, input_ids, teacher_states, exit_depths, readout, *, 
     else:
         trace = run_route_replay(student, input_ids, loops, first, exit_depths,
                              detach_reused=detach_reused,
-                             return_all_states=gate_co_adapt)
+                             return_all_states=gate_co_adapt,
+                             kv_align_positions=kv_align_positions,
+                             teacher_k4=teacher_k4,
+                             teacher_v4=teacher_v4,
+                             kv_align_k_weight=kv_align_k_weight)
     response_loss = readout(student, trace.states[-1], teacher_states)
-    if not gate_co_adapt:
+    if not gate_co_adapt and trace.kv_align_loss is None:
         return response_loss
-    gate_loss, metrics = _gate_loss(
-        student, trace.all_states, teacher_states, beta=gate_cost_beta,
-        temperature=gate_temperature, chunk_size=gate_readout_chunk_size, gate_enabled=gate_enabled,
-        max_tokens=gate_max_tokens)
-    return response_loss, gate_loss, metrics
+    return response_loss, trace.all_states, trace.kv_align_loss, trace.kv_align_metrics
 
 
 class TrainerEngineM12(FSDPEngine):
@@ -225,14 +291,24 @@ class TrainerEngineM12(FSDPEngine):
 
     def __init__(self, *args, config):
         self.cfg_m12 = config
+        self.gate_optimizer = None
+        self.teacher_readout = None
+        self._gate_w_grad = None
+        self._gate_b_grad = None
+        self._gate_valid_count = 0
+        self._gate_step_metrics = []
+        self._gate_current_beta = float(config['algorithm'].get('gate_cost_beta', 0.0))
+        self._kv_step_metrics = []
+        self._kl_step_losses = []
         super().__init__(*args)
 
     def _build_module(self):
         model = super()._build_module()
         algorithm = self.cfg_m12['algorithm']
         opt = self.cfg_m12['optimization']
-        implementation = self.cfg_m12['implementation']
-        if algorithm['student_policy'] == 'ragged' and not algorithm.get('gate_co_adapt', False):
+        if algorithm['student_policy'] == 'ragged':
+
+
             model.model.early_exit_gate.requires_grad_(False)
             model.config.rt_student_policy = 'ragged'
         model.forward = MethodType(partial(
@@ -240,29 +316,106 @@ class TrainerEngineM12(FSDPEngine):
             precision=opt.get('student_mixed_precision', opt['mixed_precision']),
             detach_reused=algorithm.get('rad_detach_reused_kv', False),
             gate_co_adapt=algorithm.get('gate_co_adapt', False),
-            gate_cost_beta=algorithm.get('gate_cost_beta', 0.0),
-            gate_temperature=algorithm.get('gate_temperature', 0.05),
-            gate_max_tokens=algorithm.get('gate_max_truncated_tokens', 2048),
-            gate_readout_chunk_size=implementation['readout_chunk_size'],
+            kv_align_k_weight=float(algorithm.get('kv_align_k_weight', 0.5)),
         ), model)
         return model
 
-    def _build_optimizer(self, module):
+    def _gate_module(self):
+        inner = self.module.module if hasattr(self.module, 'module') else self.module
+        return inner.model.early_exit_gate
 
+    def ensure_gate_optimizer(self):
         if not self.cfg_m12['algorithm'].get('gate_co_adapt', False):
-            return super()._build_optimizer(module)
-        from verl.workers.config.optimizer import build_optimizer
-        gate_params, backbone_params = [], []
-        for name, parameter in module.named_parameters():
-            (gate_params if 'early_exit_gate' in name else backbone_params).append(parameter)
-        if not gate_params:
-            raise ValueError('gate_co_adapt requested but early_exit_gate parameters were not found')
-        optimizer = build_optimizer(backbone_params, self.optimizer_config)
-        gate_group = dict(params=gate_params, lr=float(self.cfg_m12['algorithm']['gate_lr']),
-                          initial_lr=float(self.cfg_m12['algorithm']['gate_lr']),
-                          weight_decay=self.optimizer_config.weight_decay)
-        optimizer.add_param_group(gate_group)
-        return optimizer
+            return None
+        if self.gate_optimizer is None:
+            gate = self._gate_module()
+            opt = self.cfg_m12['optimization']
+            self.gate_optimizer = torch.optim.AdamW(
+                [gate.weight, gate.bias],
+                lr=float(self.cfg_m12['algorithm']['gate_lr']),
+                betas=tuple(opt['betas']),
+                eps=float(opt['eps']),
+                weight_decay=float(opt['weight_decay']),
+            )
+        return self.gate_optimizer
+
+    def reset_step_trackers(self, *, beta=0.0, teacher_readout=None):
+        self.teacher_readout = teacher_readout
+        self._gate_current_beta = float(beta)
+        self._gate_w_grad = None
+        self._gate_b_grad = None
+        self._gate_valid_count = 0
+        self._gate_step_metrics = []
+        self._kv_step_metrics = []
+        self._kl_step_losses = []
+
+    def reset_gate_step(self, *, beta, teacher_readout):
+        self.reset_step_trackers(beta=beta, teacher_readout=teacher_readout)
+
+    def collect_kv_metrics(self):
+        metrics = {}
+        if self._kl_step_losses:
+            metrics['backbone_kl_loss_mean'] = sum(self._kl_step_losses) / len(self._kl_step_losses)
+        valid = [m for m in self._kv_step_metrics if m is not None and m.get('kv_positions', 0) > 0]
+        if valid:
+            metrics['kv_align_active_responses'] = len(valid)
+            metrics['kv_align_loss_mean'] = sum(m['kv_loss'] for m in valid) / len(valid)
+            metrics['kv_align_vdist1_mean'] = sum(m['kv_vdist1'] for m in valid) / len(valid)
+            metrics['kv_align_kdist1_mean'] = sum(m['kv_kdist1'] for m in valid) / len(valid)
+            metrics['kv_align_positions'] = [m['kv_positions'] if m else 0 for m in self._kv_step_metrics]
+        elif self.cfg_m12['algorithm'].get('kv_align_weight', 0.0) > 0:
+            metrics['kv_align_active_responses'] = 0
+            metrics['kv_align_loss_mean'] = None
+            metrics['kv_align_vdist1_mean'] = None
+            metrics['kv_align_kdist1_mean'] = None
+        return metrics
+
+    def step_gate_optimizer(self):
+        gate_metrics = dict(
+            gate_loss=[m['gate_loss'] for m in self._gate_step_metrics],
+            gate_expected_depth=[m['gate_expected_depth'] for m in self._gate_step_metrics],
+            gate_p1=[m['gate_p1'] for m in self._gate_step_metrics],
+            gate_p2=[m['gate_p2'] for m in self._gate_step_metrics],
+            gate_p3=[m['gate_p3'] for m in self._gate_step_metrics],
+            gate_p4=[m['gate_p4'] for m in self._gate_step_metrics],
+            gate_positions=[m['gate_positions'] for m in self._gate_step_metrics],
+            gate_active_responses=int(self._gate_valid_count),
+            gate_effective_beta=float(self._gate_current_beta),
+        )
+        valid = [m for m in self._gate_step_metrics if m['gate_positions'] > 0]
+        if valid:
+            gate_metrics['gate_loss_mean'] = sum(m['gate_loss'] for m in valid) / len(valid)
+            gate_metrics['gate_expected_depth_mean'] = sum(m['gate_expected_depth'] for m in valid) / len(valid)
+            for k in ('gate_p1', 'gate_p2', 'gate_p3', 'gate_p4'):
+                gate_metrics[f'{k}_mean'] = sum(m[k] for m in valid) / len(valid)
+        else:
+            gate_metrics['gate_loss_mean'] = None
+            gate_metrics['gate_expected_depth_mean'] = None
+            for k in ('gate_p1', 'gate_p2', 'gate_p3', 'gate_p4'):
+                gate_metrics[f'{k}_mean'] = None
+
+        if self._gate_valid_count <= 0 or self._gate_w_grad is None:
+            gate_metrics['gate_grad_norm'] = 0.0
+            return gate_metrics
+
+        optimizer = self.ensure_gate_optimizer()
+        gate = self._gate_module()
+        device = gate.weight.device
+        for state in optimizer.state.values():
+            for key, value in list(state.items()):
+                if torch.is_tensor(value) and value.device != device:
+                    state[key] = value.to(device)
+        count = float(self._gate_valid_count)
+        gate.weight.grad = (self._gate_w_grad / count).to(device=device, dtype=gate.weight.dtype)
+        gate.bias.grad = (self._gate_b_grad / count).to(device=device, dtype=gate.bias.dtype)
+        clip_norm = float(self.cfg_m12['algorithm'].get('gate_clip_grad', 1.0))
+        grad_norm = float(torch.nn.utils.clip_grad_norm_([gate.weight, gate.bias], clip_norm))
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        gate_metrics['gate_grad_norm'] = grad_norm
+        self._gate_w_grad = None
+        self._gate_b_grad = None
+        return gate_metrics
 
     def forward_step(self, micro_batch, loss_function, forward_only):
         if len(micro_batch) != 1:
@@ -273,24 +426,63 @@ class TrainerEngineM12(FSDPEngine):
         long_replay_flag = depths is not None and input_ids.is_cuda and input_ids.size(1) > 16_384
 
 
-        gate_enabled = bool(batch.get('gate_enabled', torch.tensor([True]))[0])
+        algorithm = self.cfg_m12['algorithm']
+        gate_co_adapt = algorithm.get('gate_co_adapt', False)
+        kv_align_weight = float(algorithm.get('kv_align_weight', 0.0))
+        kv_count = int(batch['kv_align_count'][0]) if 'kv_align_count' in batch else 0
+        extra_kwargs = {}
+        if kv_align_weight > 0.0 and kv_count > 0:
+            extra_kwargs = dict(
+                kv_align_positions=batch['kv_align_positions'].values()[:kv_count],
+                teacher_k4=batch['teacher_k4'].values()[:kv_count],
+                teacher_v4=batch['teacher_v4'].values()[:kv_count],
+            )
         with torch.autograd.graph.save_on_cpu(pin_memory=True) if long_replay_flag else nullcontext():
             result = self.module(
-                input_ids, batch['teacher_states'].values(), depths, loss_function,
-                gate_enabled=gate_enabled,
-            ) if self.cfg_m12['algorithm'].get('gate_co_adapt', False) else self.module(
-                input_ids, batch['teacher_states'].values(), depths, loss_function)
-        gate_metrics = {}
-        if self.cfg_m12['algorithm'].get('gate_co_adapt', False):
-            response_loss, gate_loss, gate_metrics = result
-            response_loss = response_loss.mean() + gate_loss
+                input_ids, batch['teacher_states'].values(), depths, loss_function, **extra_kwargs
+            )
+        kv_align_loss = None
+        kv_align_metrics = None
+        if isinstance(result, tuple):
+            response_loss, all_states, kv_align_loss, kv_align_metrics = result
         else:
-            response_loss = result
+            response_loss, all_states = result, None
+        kl_mean = response_loss.mean()
+        if not forward_only:
+            if hasattr(self, '_kl_step_losses'):
+                self._kl_step_losses.append(float(kl_mean.detach()))
+            if kv_align_weight > 0.0 and hasattr(self, '_kv_step_metrics'):
+                self._kv_step_metrics.append(kv_align_metrics)
+        if gate_co_adapt and not forward_only:
+            if self.teacher_readout is None:
+                raise RuntimeError('gate_co_adapt requires teacher_readout before forward_step')
+            gate_max_positions = int(batch['gate_max_positions'][0]) if 'gate_max_positions' in batch else 0
+            student = ModelAdapter(
+                self.module.module if hasattr(self.module, 'module') else self.module,
+                self.cfg_m12['optimization'].get(
+                    'student_mixed_precision', self.cfg_m12['optimization']['mixed_precision']),
+            )
+            gw, gb, metrics = _gate_grad_and_metrics(
+                student,
+                self.teacher_readout,
+                all_states,
+                batch['teacher_states'].values(),
+                beta=self._gate_current_beta,
+                temperature=float(algorithm.get('gate_temperature', 0.05)),
+                chunk_size=int(self.cfg_m12['implementation']['readout_chunk_size']),
+                gate_max_positions=gate_max_positions,
+            )
+            self._gate_step_metrics.append(metrics)
+            if gw is not None:
+                self._gate_w_grad = gw if self._gate_w_grad is None else (self._gate_w_grad + gw)
+                self._gate_b_grad = gb if self._gate_b_grad is None else (self._gate_b_grad + gb)
+                self._gate_valid_count += 1
+        combined = kl_mean if kv_align_loss is None else (kl_mean + kv_align_weight * kv_align_loss)
 
-        loss = response_loss.mean() / tu.get(micro_batch, 'batch_item_count')
+        loss = combined / tu.get(micro_batch, 'batch_item_count')
         if not torch.isfinite(loss):
             raise FloatingPointError('Nonfinite trainer loss')
-        return loss, {'loss': loss.detach().item(), 'metrics': gate_metrics}
+        return loss, {'loss': loss.detach().item(), 'metrics': {}}
 
 
 def save_update(engine, output, config, update, data_identity, data_rng, generator, export_model):
@@ -313,6 +505,8 @@ def save_update(engine, output, config, update, data_identity, data_rng, generat
             state = dict(data_rng=data_rng.getstate(), rollout_rng=generator.get_state())
             if engine.scaler is not None:
                 state['loss_scaler'] = engine.scaler.state_dict()
+            if engine.gate_optimizer is not None:
+                state['gate_optimizer'] = engine.gate_optimizer.state_dict()
             torch.save(state, pending / 'rng_state.pt')
             write_json(pending / 'ckpt_cfg.json', config)
             write_json(pending / 'ckpt.done.json', dict(
@@ -349,6 +543,8 @@ def restore_update(engine, resume, output, config, data_identity, data_rng, gene
     generator.set_state(state['rollout_rng'])
     if engine.scaler is not None:
         engine.scaler.load_state_dict(state['loss_scaler'])
+    if 'gate_optimizer' in state and config['algorithm'].get('gate_co_adapt', False):
+        engine.ensure_gate_optimizer().load_state_dict(state['gate_optimizer'])
     copy_resume_metrics(resume, output, completed)
     return completed
 
@@ -514,19 +710,42 @@ def train_updates(config, output, device, observer, resume, stop_after_updates, 
                     continue
                 with observer.stage('teacher_forward_batch', echo=True, update=step, teacher_loops=teacher_loops):
                     teacher.model.to(device)
+                    sample_thresholds = [
+                        resolve_step_tau(
+                            algorithm['rad_tau'], config['seed'], record['problem_sha256'], update, sample=sample
+                        )
+                        for record, sample, _ in samples
+                    ] if ragged else None
                     batch = build_batch(
                         samples, teacher, teacher_loops, ragged, response_lengths=loss_lengths,
                         teacher_steering_weight=teacher_steering_weight,
                         gate_max_truncated_tokens=algorithm.get('gate_max_truncated_tokens', 2048),
+                        rollout_thresholds=sample_thresholds,
+                        gate_min_threshold=algorithm.get('gate_min_threshold', 0.0),
+                        kv_align_weight=float(algorithm.get('kv_align_weight', 0.0)),
+                        kv_align_scope=algorithm.get('kv_align_scope', 'all_decode'),
+                        kv_align_max_positions=int(algorithm.get('kv_align_max_positions', 2048)),
                     )
                     teacher.model.to('cpu')
                     teacher_head.to(device)
                 with observer.stage('verl_train_batch', echo=True, update=step, responses=len(samples)):
                     engine.to('cuda')
                     scaler = engine.scaler
+                    gate_co_adapt = algorithm.get('gate_co_adapt', False)
+                    effective_beta = 0.0
+                    if gate_co_adapt:
+                        target_beta = float(algorithm.get('gate_cost_beta', 0.0))
+                        beta_warmup = int(algorithm.get('gate_beta_warmup_steps', 0))
+                        effective_beta = (
+                            target_beta * min(1.0, step / beta_warmup) if beta_warmup > 0 else target_beta
+                        )
                     with engine.train_mode():
                         for _ in range(16):
                             scale = scaler.get_scale() if scaler is not None else None
+                            engine.reset_step_trackers(
+                                beta=effective_beta,
+                                teacher_readout=teacher.head if gate_co_adapt else None,
+                            )
                             result = engine.train_batch(batch, readout)
                             gradient_norm = float(result['metrics']['grad_norm'])
                             if math.isfinite(gradient_norm):
@@ -539,9 +758,10 @@ def train_updates(config, output, device, observer, resume, stop_after_updates, 
                                            previous_scale=scale, loss_scale=scaler.get_scale())
                         else:
                             raise FloatingPointError('Nonfinite trainer gradients after FP16 loss scale retries')
+                        gate_metrics = engine.step_gate_optimizer() if gate_co_adapt else {}
+                        kv_metrics = engine.collect_kv_metrics()
                     teacher_head.to('cpu')
                     loss = sum(result['loss'])
-                    gate_metrics = dict(result.get('metrics', {}))
                     del result, batch
                 row = dict(update=step, mean_response_loss=loss, gradient_norm=gradient_norm,
                            responses=len(samples),
@@ -587,6 +807,8 @@ def train_updates(config, output, device, observer, resume, stop_after_updates, 
                     }
                     if algorithm.get('gate_co_adapt', False):
                         row.update(gate_metrics)
+                    if kv_metrics:
+                        row.update(kv_metrics)
                 engine.lr_scheduler_step()
                 model_due, resume_due = checkpoint_due(implementation, step, final_update)
                 if model_due or resume_due:

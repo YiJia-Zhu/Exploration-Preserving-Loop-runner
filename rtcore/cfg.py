@@ -213,6 +213,30 @@ def validate_config(config):
         max_truncated = a.get("gate_max_truncated_tokens", 2048)
         if type(max_truncated) is not int or max_truncated < 0:
             raise ValueError("algorithm.gate_max_truncated_tokens must be a nonnegative integer")
+        gate_clip = a.get("gate_clip_grad", 1.0)
+        if type(gate_clip) not in (int, float) or not math.isfinite(gate_clip) or gate_clip <= 0:
+            raise ValueError("algorithm.gate_clip_grad must be finite and positive")
+        gate_min_tau = a.get("gate_min_threshold", 0.0)
+        if type(gate_min_tau) not in (int, float) or not math.isfinite(gate_min_tau) or not 0.0 <= gate_min_tau <= 1.0:
+            raise ValueError("algorithm.gate_min_threshold must be in [0, 1]")
+        beta_warmup = a.get("gate_beta_warmup_steps", 0)
+        if type(beta_warmup) is not int or beta_warmup < 0:
+            raise ValueError("algorithm.gate_beta_warmup_steps must be a nonnegative integer")
+    kv_align_weight = a.get("kv_align_weight", 0.0)
+    if type(kv_align_weight) not in (int, float) or not math.isfinite(kv_align_weight) or kv_align_weight < 0:
+        raise ValueError("algorithm.kv_align_weight must be finite and nonnegative")
+    if kv_align_weight > 0:
+        if policy != "ragged":
+            raise ValueError("kv_align_weight requires the ragged student policy")
+        kv_k_weight = a.get("kv_align_k_weight", 0.5)
+        if type(kv_k_weight) not in (int, float) or not math.isfinite(kv_k_weight) or kv_k_weight < 0:
+            raise ValueError("algorithm.kv_align_k_weight must be finite and nonnegative")
+        kv_scope = a.get("kv_align_scope", "all_decode")
+        if kv_scope not in {"all_decode", "exited_d1"}:
+            raise ValueError("algorithm.kv_align_scope must be 'all_decode' or 'exited_d1'")
+        kv_max_pos = a.get("kv_align_max_positions", 2048)
+        if type(kv_max_pos) is not int or kv_max_pos < 1:
+            raise ValueError("algorithm.kv_align_max_positions must be a positive integer")
     offline = d.get("rad_offline_responses")
     if offline is not None and (policy != "ragged" or not isinstance(offline, str) or not offline.strip()):
         raise ValueError("data.rad_offline_responses requires a mode-m1 JSONL path")

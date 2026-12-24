@@ -62,6 +62,9 @@ class LoopTrace:
     coda_token_positions: int = 0
     reused_token_loops: int = 0
     all_states: tuple = None
+    last_kv: tuple = None
+    kv_align_loss: object = None
+    kv_align_metrics: object = None
 
 
 class ModelAdapter:
@@ -287,13 +290,57 @@ class ModelAdapter:
         with self.autocast():
             return self.model.lm_head(states).float()
 
-    def response_trace(self, ids, loops, start, endpoint="fixed", exit_threshold=0.9):
+    def response_trace(self, ids, loops, start, endpoint="fixed", exit_threshold=0.9,
+                       *, capture_last_kv_positions=None):
         if endpoint == 'native_adaptive':
             return self.native_adaptive_response_trace(ids,loops,start,exit_threshold)
+        if capture_last_kv_positions is not None and len(capture_last_kv_positions) > 0:
+            if endpoint != "fixed":
+                raise ValueError("Final-loop KV capture requires a fixed-depth teacher")
+            return self._fixed_response_trace_with_last_kv(ids, loops, start, capture_last_kv_positions)
         trace = self.trace(ids, loops, use_cache=False)
         return LoopTrace(tuple(h[0, start:] for h in trace.states),
                          tuple(g[0, start:] for g in trace.gates),
                          executed_token_loops=trace.executed_token_loops)
+
+    def _fixed_response_trace_with_last_kv(self, ids, loops, start, kv_positions):
+
+        if ids.ndim != 2 or ids.shape[0] != 1 or loops < 1:
+            raise ValueError("Invalid sequence or depth for final-loop KV capture")
+        backbone = self.model.model
+        if backbone.has_sliding_layers or backbone.config.attention_dropout != 0:
+            raise ValueError("Final-loop KV capture requires full attention with zero dropout")
+        indices = (start + torch.as_tensor(kv_positions, dtype=torch.long, device=ids.device)).reshape(-1)
+        captured_k, captured_v = [], []
+
+        class _CaptureLastKV:
+            def update(self, keys, values, layer_idx, *args, **kwargs):
+                captured_k.append(keys[0, :, indices, :].transpose(0, 1).detach().to(dtype=torch.bfloat16, device='cpu'))
+                captured_v.append(values[0, :, indices, :].transpose(0, 1).detach().to(dtype=torch.bfloat16, device='cpu'))
+                return keys, values
+
+        positions = torch.arange(ids.shape[1], device=ids.device)
+        states, gates = [], []
+        with self.autocast():
+            hidden = backbone.embed_tokens(ids)
+            rotary = backbone.rotary_emb(hidden, positions[None])
+            for depth in range(loops):
+                cache = _CaptureLastKV() if depth == loops - 1 else None
+                for layer in backbone.layers:
+                    hidden = layer.forward(
+                        hidden, attention_mask=None, position_ids=positions[None],
+                        past_key_value=cache, cache_position=positions,
+                        position_embeddings=rotary, current_ut=depth,
+                    )
+                hidden = backbone.norm(hidden)
+                states.append(hidden[0, start:])
+                gates.append(backbone.early_exit_gate(hidden)[0, start:])
+
+        last_k = torch.stack(captured_k, dim=1)
+        last_v = torch.stack(captured_v, dim=1)
+        return LoopTrace(tuple(states), tuple(gates),
+                         executed_token_loops=ids.shape[1] * loops,
+                         last_kv=(last_k, last_v))
 
     def native_adaptive_response_trace(self, ids, loops, start, threshold):
 

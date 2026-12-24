@@ -2,6 +2,7 @@ import random
 import weakref
 
 import torch
+import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .kv_buf import TensorBuffer
@@ -187,8 +188,30 @@ def run_route_decode(backend, ids, loops, threshold, cache=None):
                      exits=torch.full_like(ids, len(states)), executed_token_loops=length * len(states))
 
 
+def _compute_loop1_kv_alignment(previous, first, kv_positions, teacher_k4, teacher_v4, k_weight):
+
+    num_layers = len(previous) // 2
+    abs_pos = first + kv_positions.to(device=previous[0].device, dtype=torch.long)
+    v_sum = previous[0].new_zeros((), dtype=torch.float32)
+    k_sum = previous[0].new_zeros((), dtype=torch.float32)
+    for layer_idx in range(num_layers):
+        v1 = previous[2 * layer_idx + 1][0, :, abs_pos, :].transpose(0, 1).float()
+        vt = teacher_v4[:, layer_idx].to(device=v1.device, dtype=torch.float32)
+        v_sum = v_sum + (1.0 - F.cosine_similarity(v1, vt, dim=-1)).mean()
+        if k_weight > 0.0:
+            k1 = previous[2 * layer_idx][0, :, abs_pos, :].transpose(0, 1).float()
+            kt = teacher_k4[:, layer_idx].to(device=k1.device, dtype=torch.float32)
+            k_sum = k_sum + (1.0 - F.cosine_similarity(k1, kt, dim=-1)).mean()
+    v_mean = v_sum / float(num_layers)
+    k_mean = k_sum / float(num_layers)
+    loss = v_mean + float(k_weight) * k_mean
+    return loss, dict(kv_vdist1=float(v_mean.detach()), kv_kdist1=float(k_mean.detach()),
+                      kv_loss=float(loss.detach()), kv_positions=int(abs_pos.numel()))
+
+
 def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_reused=False,
-                 full_kv=False, return_all_states=False):
+                 full_kv=False, return_all_states=False,
+                 kv_align_positions=None, teacher_k4=None, teacher_v4=None, kv_align_k_weight=0.5):
 
     backbone = _backbone(backend, inputs, loops)
     depths = torch.cat((inputs.new_full((first,), loops), rollout_depths)).reshape(1, -1)
@@ -199,6 +222,13 @@ def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_re
         depths = torch.full_like(depths, loops)
     positions = torch.arange(inputs.shape[1], device=inputs.device)
     use_checkpoint = torch.is_grad_enabled() and backend.model.is_gradient_checkpointing
+    kv_align_loss = None
+    kv_align_metrics = None
+    want_kv_align = (
+        kv_align_positions is not None
+        and teacher_v4 is not None
+        and kv_align_positions.numel() > 0
+    )
     with backend.autocast():
         hidden = backbone.embed_tokens(inputs)
         rotary = backbone.rotary_emb(hidden, positions[None])
@@ -207,7 +237,7 @@ def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_re
         all_states = []
         for depth in range(loops):
             live = (depths >= depth + 1)[:, None, :, None]
-            keep_cache = depth + 1 < loops
+            keep_cache = depth + 1 < loops or (depth == 0 and want_kv_align)
             if use_checkpoint:
                 hidden, previous = _checkpointed_replay_round(
                     backbone, hidden, positions, rotary, depth, previous, live, detach_reused, keep_cache)
@@ -215,10 +245,15 @@ def run_route_replay(backend, inputs, loops, first, rollout_depths, *, detach_re
                 cache = StepRouteKV(previous, live, detach_reused)
                 hidden = _run_round(backbone, hidden, positions, rotary, depth, cache)
                 previous = cache.effective if keep_cache else ()
+            if depth == 0 and want_kv_align:
+                kv_align_loss, kv_align_metrics = _compute_loop1_kv_alignment(
+                    previous, first, kv_align_positions, teacher_k4, teacher_v4, kv_align_k_weight
+                )
             state = hidden[0, first:]
             if return_all_states:
                 all_states.append(state.detach())
             selected = state if selected is None else torch.where(
                 (rollout_depths == depth + 1)[:, None], state, selected)
     return LoopTrace((selected,), (), executed_token_loops=inputs.numel() * loops,
-                     all_states=tuple(all_states) if return_all_states else None)
+                     all_states=tuple(all_states) if return_all_states else None,
+                     kv_align_loss=kv_align_loss, kv_align_metrics=kv_align_metrics)
