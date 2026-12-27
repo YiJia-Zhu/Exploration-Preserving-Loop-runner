@@ -271,7 +271,8 @@ def eval_dyn_worker(jobs, questions, pending, response_path, gpus, settings, che
             with DynWorkerClient.from_release(checkpoint, gpu["uuid"], log, loops=4,
                     max_model_len=settings["max_model_len"], dtype=settings["dtype"],
                     max_num_seqs=RAGGED_SLOTS, max_num_batched_tokens=4096,
-                    prefill_chunk_size=128, kv_block_size=64, eager=eager) as actor:
+                    prefill_chunk_size=128, kv_block_size=64, eager=eager,
+                    refresh_layer0_kv=bool(settings.get("refresh_layer0_kv", False))) as actor:
                 if actor.runtime["kv_layout"] != "last_exited":
                     raise RuntimeError("vLLM-RLT did not report LAST_EXITED")
                 block = actor.runtime["kv_block_size"]
@@ -660,6 +661,8 @@ def arguments():
                         help="Restore the decode histories in a previous 8K dynamic mode directory.")
     parser.add_argument("--dyn-threshold", type=float, default=0.1)
     parser.add_argument("--rlt-dtype", choices=("float32", "bfloat16"), default="float32")
+    parser.add_argument("--refresh-layer0-kv", action="store_true",
+                        help="Refresh Layer 0 deep-plane K/V from post-Loop-1 hidden states on d=1 exits.")
     parser.add_argument("--eager", action="store_true", help="Disable CUDA Graphs for both backends.")
     args = parser.parse_args()
     if args.extend_from and (not args.benchmark_limits or args.modes != ["p2"] or args.phase not in ("all", "infer")):
@@ -729,6 +732,8 @@ def main():
                             inference_backend="vllm-rlt" if ragged else "vllm",
                             attention_backend="triton" if ragged else "FLASHINFER",
                             exit_threshold=args.dyn_threshold if ragged else None)
+            if ragged and args.refresh_layer0_kv:
+                settings["refresh_layer0_kv"] = True
             folder = out / mode
             folder.mkdir(exist_ok=True)
             infer_mode(args, mode, folder, questions, jobs, settings, checkpoint, tokenizer)

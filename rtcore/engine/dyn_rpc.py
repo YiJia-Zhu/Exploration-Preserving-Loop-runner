@@ -40,7 +40,7 @@ class DynWorkerClient(ServeWorkerClient):
                  max_num_seqs=None, max_num_batched_tokens=None, prefill_chunk_size=None,
                  attention_backend='triton', async_scheduling=False, prefix_caching=False,
                  python_bin=None, kv_block_size=None, dtype=None, kv_cache_memory_bytes=None,
-                 entropy_limit=None):
+                 entropy_limit=None, refresh_layer0_kv=False):
         checkout = Path(__file__).resolve().parents[2] / 'runtime_envs/rlt_src'
         if python_bin is None and not (checkout / 'vllm_rlt').is_dir():
             raise FileNotFoundError(f'Clone dyn-engine into {checkout}')
@@ -65,6 +65,8 @@ class DynWorkerClient(ServeWorkerClient):
             command.append('--async-scheduling')
         if prefix_caching:
             command.append('--enable-prefix-caching')
+        if refresh_layer0_kv:
+            command.append('--refresh-layer0-kv')
         self._start(command, gpu, log_path, python_paths=(checkout,) if python_bin is None else ())
         precision = {} if dtype is None else {'weight_dtype': dtype, 'kv_dtype': dtype}
         if dtype == 'float32':

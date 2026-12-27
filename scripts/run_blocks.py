@@ -19,8 +19,10 @@ from scripts.run_bench import file_digest, select_gpus
 
 
 def validate(block):
-    assert set(block) == {'hashes', 'mode', 'threshold', 'context', 'cap', 'slots', 'jobs'}
+    assert set(block) - {'refresh_layer0_kv'} == {'hashes', 'mode', 'threshold', 'context', 'cap', 'slots', 'jobs'}
     mode, tau, cap = block['mode'], block['threshold'], block['cap']
+    if 'refresh_layer0_kv' in block:
+        assert mode == 'r' and type(block['refresh_layer0_kv']) is bool
     assert mode in ('f2', 'f3', 'f4', 'r', 'h') and cap in (8192, 16384)
     assert block['slots'] in (3, 4, 6, 8) or (mode == 'f3' and block['slots'] == 12)
     if mode.startswith('f'):
@@ -83,6 +85,9 @@ def run(args):
     settings = dict(input_sha256=args.sha256, mode=mode, loops=loops, dtype=dtype, cap=block['cap'],
                     model_hashes=block['hashes'], threshold=block['threshold'], context=block['context'],
                     slots=block['slots'], temperature=1., top_p=.7, seed=42, repetition=REPETITION_DETECTION)
+    refresh = block.get('refresh_layer0_kv', False)
+    if refresh:
+        settings['refresh_layer0_kv'] = True
     cfg = dest/'eval_cfg.json'
     if cfg.exists():
         assert json.loads(cfg.read_bytes()) == settings
@@ -107,7 +112,8 @@ def run(args):
     else:
         small = gpu['memory_total_MiB'] < 30000
         extra = dict(entropy_limit=block['threshold']) if mode == 'h' else {}
-        actor = DynWorkerClient.from_release(**opts, **extra, max_num_batched_tokens=128 if small else 4096,
+        actor = DynWorkerClient.from_release(**opts, **extra, refresh_layer0_kv=refresh,
+                                      max_num_batched_tokens=128 if small else 4096,
                                       prefill_chunk_size=128, kv_block_size=64,
                                       kv_cache_memory_bytes=44800 * 393216 if small else None)
     with actor, output.open('a', buffering=1) as stream:
@@ -117,6 +123,7 @@ def run(args):
             assert info['native_fixed_student'] and info['vllm_version'].startswith('0.26.')
         else:
             assert info['kv_layout'] == 'last_exited' and info['kv_dtype'] == dtype
+            assert info.get('refresh_layer0_kv', False) is refresh
             assert info.get('entropy_limit') == (block['threshold'] if mode == 'h' else None)
             assert info['kv_tokens'] >= ((block['context']+63)//64)*64*4
         with (dest/'runtime.jsonl').open('a') as log:

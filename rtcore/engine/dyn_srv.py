@@ -1,5 +1,5 @@
 import argparse
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from enum import Enum
 import json
@@ -70,6 +70,57 @@ def install_prefix_replay(scheduler, prefixes):
     scheduler._record_token = commit
 
 
+def install_layer0_kv_refresh(engine):
+
+    import torch
+    from vllm_rlt.layers import apply_rotary_pos_emb
+
+    runner = engine.model_runner
+    model = engine.model
+    cache = engine.cache_manager
+    orig_finalize_many = runner.finalize_many
+
+    @torch.no_grad()
+    def finalize_many_with_l0_refresh(requests):
+        orig_finalize_many(requests)
+        if not requests or cache.layout != 'last_exited' or cache.max_loops <= 1:
+            return
+        d1_reqs = [r for r in requests if r.loops_done == 1]
+        if not d1_reqs:
+            return
+        stream = runner.boundary_stream
+        with torch.cuda.stream(stream) if stream is not None else nullcontext():
+            if stream is not None:
+                for request in d1_reqs:
+                    event = runner.events.get(request.request_id)
+                    if event is not None:
+                        stream.wait_event(event)
+            h1 = torch.stack([r.hidden_state for r in d1_reqs], dim=0)
+            pos = torch.tensor([r.position for r in d1_reqs], device=h1.device, dtype=torch.long)
+            cos, sin = model.model.rotary_emb(h1, pos)
+            layer0 = model.model.layers[0]
+            x = layer0.input_layernorm(h1)
+            attn = layer0.self_attn
+            shape = (h1.shape[0], -1, attn.config.head_dim)
+            k = attn.k_proj(x).view(shape)
+            v = attn.v_proj(x).view(shape)
+            _, k = apply_rotary_pos_emb(k, k, cos, sin)
+            for idx, request in enumerate(d1_reqs):
+                allocation = cache._get_allocation(request.request_id)
+                logical_page, offset = divmod(request.position, cache.block_size)
+                for depth in range(1, cache.max_loops):
+                    dest = allocation.block_tables[cache._plane(depth)][logical_page]
+                    cache.key_cache[dest, 0, offset].copy_(k[idx])
+                    cache.value_cache[dest, 0, offset].copy_(v[idx])
+            if stream is not None:
+                done = torch.cuda.Event()
+                done.record(stream)
+                for request in d1_reqs:
+                    runner.events[request.request_id] = done
+
+    runner.finalize_many = finalize_many_with_l0_refresh
+
+
 def execution_token_loops(output, params, prefill_loops):
     depths = output.exit_depths
     if (not depths or len(depths) != len(output.token_ids) or depths[0] != prefill_loops
@@ -96,6 +147,7 @@ def main():
     parser.add_argument('--eager', action='store_true')
     parser.add_argument('--async-scheduling', action='store_true')
     parser.add_argument('--enable-prefix-caching', action='store_true')
+    parser.add_argument('--refresh-layer0-kv', action='store_true')
     args = parser.parse_args()
     protocol = sys.stdout
 
@@ -165,6 +217,8 @@ def main():
             prefixes = {}
             if not args.async_scheduling:
                 install_prefix_replay(engine.scheduler, prefixes)
+            if args.refresh_layer0_kv:
+                install_layer0_kv_refresh(engine)
         effective = engine.scheduler.config
         runtime = dict(
             ready=True, executed_loops=args.loops, backend='vllm-rlt',
@@ -186,6 +240,7 @@ def main():
             kv_tokens=engine.cache_manager.num_blocks * engine.cache_manager.block_size,
             speculative_config=None,
             repetition_detection=REPETITION_DETECTION,
+            refresh_layer0_kv=bool(args.refresh_layer0_kv),
         )
         if args.entropy_limit is not None:
             runtime.update(entropy_limit=args.entropy_limit, entropy_units='nats',
