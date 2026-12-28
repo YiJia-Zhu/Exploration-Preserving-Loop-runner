@@ -50,6 +50,16 @@ def request(q, block):
                 exit_threshold=block['threshold'] if mode == 'r' else .5 if mode == 'h' else 1.)
 
 
+def request_wave_size(block, memory_mib, pending):
+
+
+    if block.get('rlt_fp32') and memory_mib < 30000:
+        return min(4, pending)
+    if not block['mode'].startswith('f') and block['slots'] == 4:
+        return min(12, pending)
+    return pending
+
+
 def recovered(path, jobs):
     seen = set()
     with path.open('a+b') as stream:
@@ -138,11 +148,11 @@ def run(args):
             assert info.get('refresh_layer0_kv', False) is refresh
             assert info.get('entropy_limit') == (block['threshold'] if mode == 'h' else None)
             assert info['kv_tokens'] >= ((block['context']+63)//64)*64*info['kv_storage_depths']
+        wave = request_wave_size(block, gpu['memory_total_MiB'], len(todo))
         with (dest/'runtime.jsonl').open('a') as log:
             print(json.dumps(dict(runtime=info, gpu=gpu, started=time.time(), pending=len(todo),
-                                  slurm=os.environ.get('SLURM_JOB_ID'))), file=log)
+                                  wave_size=wave, slurm=os.environ.get('SLURM_JOB_ID'))), file=log)
         start = time.monotonic()
-        wave = 12 if not fixed and block['slots'] == 4 else len(todo)
         for offset in range(0, len(todo), wave):
             keys = todo[offset:offset+wave]
             reqs = [jobs[k] for k in keys]
