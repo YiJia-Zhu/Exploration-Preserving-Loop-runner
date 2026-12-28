@@ -148,6 +148,8 @@ def main():
     parser.add_argument('--async-scheduling', action='store_true')
     parser.add_argument('--enable-prefix-caching', action='store_true')
     parser.add_argument('--refresh-layer0-kv', action='store_true')
+    parser.add_argument('--enable-preemption', action='store_true',
+                        help='Grow KV allocations on demand and suspend requests to CPU under pressure')
     args = parser.parse_args()
     protocol = sys.stdout
 
@@ -189,7 +191,7 @@ def main():
                 if args.async_scheduling or args.loops != 4 or args.dtype != 'float32':
                     raise ValueError('Entropy readout expects synchronous FP32 with four loops')
                 model.model.early_exit_gate = EntropyExit(model.lm_head, args.entropy_limit).eval()
-            scheduler = SchedulerConfig(**{
+            scheduler = SchedulerConfig(enable_preemption=args.enable_preemption, **{
                 name: getattr(args, name)
                 for name in ('max_num_seqs', 'max_num_batched_tokens', 'prefill_chunk_size')
                 if getattr(args, name) is not None
@@ -199,6 +201,7 @@ def main():
                 cache_options['kv_cache_memory_bytes'] = args.kv_cache_memory_bytes
             cache_config = CacheConfig(
                 layout='last_exited', gpu_memory_utilization=0.9,
+                incremental_allocation=args.enable_preemption,
                 enable_prefix_caching=args.enable_prefix_caching, **cache_options)
             engine = StageEngine(
                 model,
@@ -242,6 +245,9 @@ def main():
             repetition_detection=REPETITION_DETECTION,
             refresh_layer0_kv=bool(args.refresh_layer0_kv),
         )
+        if args.enable_preemption:
+            runtime.update(incremental_allocation=engine.cache_manager.incremental_allocation,
+                           enable_preemption=effective.enable_preemption)
         if args.entropy_limit is not None:
             runtime.update(entropy_limit=args.entropy_limit, entropy_units='nats',
                            exit_rule='first_entropy_leq', entropy_distribution='full_vocab')
@@ -254,6 +260,8 @@ def main():
             if message['op'] != 'generate':
                 raise ValueError(f"Unsupported operation {message['op']}")
             cached_before = engine.cache_manager.prefix_hits
+            if args.enable_preemption:
+                before = (engine.preemption.preemptions, engine.preemption.resumptions)
             start = time.perf_counter()
             first_token_times = {}
             params_by_id = {}
@@ -326,9 +334,13 @@ def main():
                                       finish_reason=output.finish_reason, request_timing=timing,
                                       executed_token_loops=token_loops, **extra)))
             prompt_tokens = sum(len(request['input_ids']) for request in message['requests'])
+            scheduling = {}
+            if args.enable_preemption:
+                scheduling.update(preemptions=engine.preemption.preemptions - before[0],
+                                  resumptions=engine.preemption.resumptions - before[1])
             print(json.dumps(dict(event='dyn_srv_done', seconds=time.perf_counter()-start,
                 requests=len(message['requests']), prompt_tokens=prompt_tokens,
-                cached_prompt_tokens=engine.cache_manager.prefix_hits-cached_before)),
+                cached_prompt_tokens=engine.cache_manager.prefix_hits-cached_before, **scheduling)),
                 file=sys.stderr, flush=True)
             emit(dict(ok=True, done=True))
     except Exception as exc:

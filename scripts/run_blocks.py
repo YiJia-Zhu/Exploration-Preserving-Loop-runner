@@ -19,12 +19,14 @@ from scripts.run_bench import file_digest, select_gpus
 
 
 def validate(block):
-    assert set(block) - {'refresh_layer0_kv'} == {'hashes', 'mode', 'threshold', 'context', 'cap', 'slots', 'jobs'}
+    assert set(block) - {'refresh_layer0_kv', 'rlt_fp32'} == {'hashes', 'mode', 'threshold', 'context', 'cap', 'slots', 'jobs'}
     mode, tau, cap = block['mode'], block['threshold'], block['cap']
+    if 'rlt_fp32' in block:
+        assert block['rlt_fp32'] is True and mode in ('r', 'f2', 'f4')
     if 'refresh_layer0_kv' in block:
         assert mode == 'r' and type(block['refresh_layer0_kv']) is bool
     assert mode in ('f2', 'f3', 'f4', 'r', 'h') and cap in (8192, 16384)
-    assert block['slots'] in (3, 4, 6, 8) or (mode == 'f3' and block['slots'] == 12)
+    assert (block.get('rlt_fp32') and block['slots'] == 16) or block['slots'] in (3, 4, 6, 8) or (mode == 'f3' and block['slots'] == 12)
     if mode.startswith('f'):
         assert tau is None
     else:
@@ -81,11 +83,15 @@ def run(args):
     mode = block['mode']
     fixed = mode.startswith('f')
     loops = int(mode[1]) if fixed else 4
-    dtype = 'bfloat16' if fixed else 'float32'
+    fp32 = block.get('rlt_fp32', False)
+    official = fixed and not fp32
+    dtype = 'bfloat16' if official else 'float32'
     settings = dict(input_sha256=args.sha256, mode=mode, loops=loops, dtype=dtype, cap=block['cap'],
                     model_hashes=block['hashes'], threshold=block['threshold'], context=block['context'],
                     slots=block['slots'], temperature=1., top_p=.7, seed=42, repetition=REPETITION_DETECTION)
     refresh = block.get('refresh_layer0_kv', False)
+    if fp32:
+        settings['rlt_fp32'] = True
     if refresh:
         settings['refresh_layer0_kv'] = True
     cfg = dest/'eval_cfg.json'
@@ -106,26 +112,32 @@ def run(args):
     print(time.strftime('%FT%T'), 'pending', len(todo), flush=True)
     opts = dict(model=model, gpu=gpu['uuid'], log_path=dest/'actor.log', loops=loops,
                 max_model_len=block['context'], dtype=dtype, max_num_seqs=block['slots'])
-    if fixed:
+    if official:
         actor = ServeWorkerClient(**opts, policy='fixed', memory_fraction=.9, attention_backend='FLASHINFER',
                           python_bin=ROOT/'runtime_envs/vllm026/bin/python')
     else:
         small = gpu['memory_total_MiB'] < 30000
         extra = dict(entropy_limit=block['threshold']) if mode == 'h' else {}
+
+        budget = 128 if small else 4096
+        if fp32:
+            if small:
+                opts['max_num_seqs'] = min(3, block['slots'])
+            budget = 128 if small else 128 * block['slots']
         actor = DynWorkerClient.from_release(**opts, **extra, refresh_layer0_kv=refresh,
-                                      max_num_batched_tokens=128 if small else 4096,
+                                      max_num_batched_tokens=budget, enable_preemption=fp32,
                                       prefill_chunk_size=128, kv_block_size=64,
-                                      kv_cache_memory_bytes=44800 * 393216 if small else None)
+                                      kv_cache_memory_bytes=(40960 if fp32 else 44800) * 393216 if small else None)
     with actor, output.open('a', buffering=1) as stream:
         info = actor.runtime
         assert info['weight_dtype'] == dtype and info['executed_loops'] == loops
-        if fixed:
+        if official:
             assert info['native_fixed_student'] and info['vllm_version'].startswith('0.26.')
         else:
             assert info['kv_layout'] == 'last_exited' and info['kv_dtype'] == dtype
             assert info.get('refresh_layer0_kv', False) is refresh
             assert info.get('entropy_limit') == (block['threshold'] if mode == 'h' else None)
-            assert info['kv_tokens'] >= ((block['context']+63)//64)*64*4
+            assert info['kv_tokens'] >= ((block['context']+63)//64)*64*info['kv_storage_depths']
         with (dest/'runtime.jsonl').open('a') as log:
             print(json.dumps(dict(runtime=info, gpu=gpu, started=time.time(), pending=len(todo),
                                   slurm=os.environ.get('SLURM_JOB_ID'))), file=log)
@@ -134,14 +146,16 @@ def run(args):
         for offset in range(0, len(todo), wave):
             keys = todo[offset:offset+wave]
             reqs = [jobs[k] for k in keys]
-            results = (actor.iter_fixed_responses(reqs) if fixed else
+            results = (actor.iter_fixed_responses(reqs) if official else
                        ((j,r) for j,r,_ in actor.iter_responses(reqs)))
             for j, r in results:
                 k, req = keys[j], reqs[j]
                 t = r['token_ids']
-                d = [loops]*len(t) if fixed else r['exit_depths']
+                d = [loops]*len(t) if official else r['exit_depths']
                 assert k not in seen and 0 < len(t) == len(d) <= block['cap']
                 assert d[0] == loops and set(d) <= {1,2,3,4}
+                if fixed:
+                    assert set(d) == {loops}
                 cost = loops*len(req['input_ids']) + sum(d[1:])
                 assert r.get('executed_token_loops', cost) == cost
                 finish = r['finish_reason']
