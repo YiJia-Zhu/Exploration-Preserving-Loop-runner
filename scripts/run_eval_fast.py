@@ -139,6 +139,7 @@ def main():
                                            eager=args.eager,max_num_seqs=settings.get('rlt_max_num_seqs'),
                                            max_num_batched_tokens=settings.get('rlt_max_num_batched_tokens'),
                                            prefill_chunk_size=settings.get('rlt_prefill_chunk_size'),
+                                           refresh_layer0_kv=bool(config['algorithm'].get('refresh_layer0_kv', False)),
                                            attention_backend=settings.get('rlt_attention_backend','triton'),
                                            async_scheduling=settings.get('rlt_async_scheduling',False),
                                            prefix_caching=settings.get('rlt_prefix_caching',False))

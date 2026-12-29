@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import time
 
@@ -8,7 +9,20 @@ from rtcore.gpu_info import record_gpu_memory
 from rtcore.decode import GeneratedResponse
 from rtcore.route_kv import resolve_step_tau
 from rtcore.dup_guard import REPETITION_FINISH_REASON
-from .dyn_rpc import DynWorkerClient
+from .dyn_rpc import RLT_DEFAULT_PREFILL_CHUNK_SIZE, default_rlt_scheduler_options, DynWorkerClient
+
+
+def _rollout_scheduler_options(model=None):
+
+    defaults = default_rlt_scheduler_options(model)
+    value = os.environ.get('RT_DYN_SEQS', str(defaults['max_num_seqs']))
+    if not value.isdecimal() or int(value) < 1:
+        raise ValueError('RT_DYN_SEQS must be a positive integer')
+    seqs = int(value)
+    budget = defaults['max_num_batched_tokens'] if seqs == defaults['max_num_seqs'] else (
+        RLT_DEFAULT_PREFILL_CHUNK_SIZE * seqs)
+    return dict(max_num_seqs=seqs, max_num_batched_tokens=budget,
+                prefill_chunk_size=RLT_DEFAULT_PREFILL_CHUNK_SIZE, enable_preemption=True)
 
 
 def collect_dyn_rollouts(student, snapshot, config, records, update, generator, output, gpu, observer):
@@ -41,8 +55,9 @@ def collect_dyn_rollouts(student, snapshot, config, records, update, generator, 
         actor = DynWorkerClient.from_release(
             snapshot, gpu, Path(output) / 'dyn_gen.log', loops=loops,
             max_model_len=max(len(request['input_ids']) for request in requests) + cap,
-            max_num_batched_tokens=4096, prefill_chunk_size=128, kv_block_size=64,
-            dtype=worker_dtype(config))
+            kv_block_size=64, dtype=worker_dtype(config),
+            refresh_layer0_kv=bool(config['algorithm'].get('refresh_layer0_kv', False)),
+            **_rollout_scheduler_options(snapshot))
     with actor:
         if actor.runtime['kv_layout'] != 'last_exited' or actor.runtime['executed_loops'] != loops:
             raise RuntimeError('Unexpected mode-m1 rollout KV layout or prefill depth')

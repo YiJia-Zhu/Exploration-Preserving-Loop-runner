@@ -52,10 +52,11 @@ def evaluation_engines(modes, pending, args, config, directory, max_model_len, g
                     python_bin=Path(os.environ.get('RT_VLLM_ENV') or (ROOT / 'runtime_envs/vllm026')) / 'bin/python', attention_backend='FLASHINFER',
                     **readout)
             else:
-                from rtcore.engine.dyn_rpc import DynWorkerClient
+                from rtcore.engine.dyn_rpc import DynWorkerClient, default_rlt_scheduler_options
                 backend = DynWorkerClient.from_release(directory, gpu, log, loops=loops,
-                    max_model_len=max_model_len, max_num_batched_tokens=4096,
-                    prefill_chunk_size=128, kv_block_size=64, dtype=args.rlt_dtype)
+                    max_model_len=max_model_len, kv_block_size=64, dtype=args.rlt_dtype,
+                    refresh_layer0_kv=bool(config['algorithm'].get('refresh_layer0_kv', False)),
+                    **default_rlt_scheduler_options(directory))
         if name == 'pytorch':
             if any(mode[0] == 'learned' for mode in group) and getattr(
                     backend.model.config, 'rt_student_policy', None) != 'learned':

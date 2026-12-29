@@ -237,6 +237,11 @@ def validate_config(config):
         kv_max_pos = a.get("kv_align_max_positions", 2048)
         if type(kv_max_pos) is not int or kv_max_pos < 1:
             raise ValueError("algorithm.kv_align_max_positions must be a positive integer")
+    refresh_l0 = a.get("refresh_layer0_kv", False)
+    if type(refresh_l0) is not bool:
+        raise ValueError("algorithm.refresh_layer0_kv must be boolean")
+    if refresh_l0 and policy != "ragged":
+        raise ValueError("refresh_layer0_kv requires the ragged student policy")
     offline = d.get("rad_offline_responses")
     if offline is not None and (policy != "ragged" or not isinstance(offline, str) or not offline.strip()):
         raise ValueError("data.rad_offline_responses requires a mode-m1 JSONL path")
