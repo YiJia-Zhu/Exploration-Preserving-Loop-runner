@@ -19,13 +19,15 @@ from scripts.run_bench import file_digest, select_gpus
 
 
 def validate(block):
-    assert set(block) - {'refresh_layer0_kv', 'rlt_fp32'} == {'hashes', 'mode', 'threshold', 'context', 'cap', 'slots', 'jobs'}
+    assert set(block) - {'refresh_layer0_kv', 'rlt_fp32', 'min_loops'} == {'hashes', 'mode', 'threshold', 'context', 'cap', 'slots', 'jobs'}
     mode, tau, cap = block['mode'], block['threshold'], block['cap']
     if 'rlt_fp32' in block:
         assert block['rlt_fp32'] is True and mode in ('r', 'f2', 'f4')
     if 'refresh_layer0_kv' in block:
         assert mode == 'r' and type(block['refresh_layer0_kv']) is bool
-    assert mode in ('f2', 'f3', 'f4', 'r', 'h') and cap in (8192, 16384)
+    if 'min_loops' in block:
+        assert mode == 'r' and type(block['min_loops']) is int and 1 <= block['min_loops'] <= 4
+    assert mode in ('f2', 'f3', 'f4', 'r', 'h') and cap in (1024, 8192, 16384)
     assert (block.get('rlt_fp32') and block['slots'] == 16) or block['slots'] in (3, 4, 6, 8) or (mode == 'f3' and block['slots'] == 12)
     if mode.startswith('f'):
         assert tau is None
@@ -46,7 +48,7 @@ def request(q, block):
     mode = block['mode']
     return dict(input_ids=q['input_ids'], seed=sample_seed(42, q['fingerprint'], q['sample']),
                 max_new_tokens=block['cap'], temperature=1., top_p=.7, stop_on_repetition=True,
-                min_loops=int(mode[1]) if mode.startswith('f') else 1,
+                min_loops=int(mode[1]) if mode.startswith('f') else block.get('min_loops', 1),
                 exit_threshold=block['threshold'] if mode == 'r' else .5 if mode == 'h' else 1.)
 
 
@@ -104,6 +106,8 @@ def run(args):
         settings['rlt_fp32'] = True
     if refresh:
         settings['refresh_layer0_kv'] = True
+    if 'min_loops' in block:
+        settings['min_loops'] = block['min_loops']
     cfg = dest/'eval_cfg.json'
     if cfg.exists():
         assert json.loads(cfg.read_bytes()) == settings
@@ -163,7 +167,7 @@ def run(args):
                 t = r['token_ids']
                 d = [loops]*len(t) if official else r['exit_depths']
                 assert k not in seen and 0 < len(t) == len(d) <= block['cap']
-                assert d[0] == loops and set(d) <= {1,2,3,4}
+                assert d[0] == loops and set(d) <= set(range(req['min_loops'], loops + 1))
                 if fixed:
                     assert set(d) == {loops}
                 cost = loops*len(req['input_ids']) + sum(d[1:])
