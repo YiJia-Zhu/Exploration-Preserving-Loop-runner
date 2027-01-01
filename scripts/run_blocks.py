@@ -27,7 +27,7 @@ def validate(block):
         assert mode == 'r' and type(block['refresh_layer0_kv']) is bool
     if 'min_loops' in block:
         assert mode == 'r' and type(block['min_loops']) is int and 1 <= block['min_loops'] <= 4
-    assert mode in ('f2', 'f3', 'f4', 'r', 'h') and cap in (1024, 8192, 16384)
+    assert mode in ('f2', 'f3', 'f4', 'r', 'h', 'native') and cap in (1024, 8192, 16384)
     assert (block.get('rlt_fp32') and block['slots'] == 16) or block['slots'] in (3, 4, 6, 8) or (mode == 'f3' and block['slots'] == 12)
     if mode.startswith('f'):
         assert tau is None
@@ -49,10 +49,13 @@ def request(q, block):
     return dict(input_ids=q['input_ids'], seed=sample_seed(42, q['fingerprint'], q['sample']),
                 max_new_tokens=block['cap'], temperature=1., top_p=.7, stop_on_repetition=True,
                 min_loops=int(mode[1]) if mode.startswith('f') else block.get('min_loops', 1),
-                exit_threshold=block['threshold'] if mode == 'r' else .5 if mode == 'h' else 1.)
+                exit_threshold=block['threshold'] if mode in ('r', 'native') else .5 if mode == 'h' else 1.)
 
 
 def request_wave_size(block, memory_mib, pending):
+    if block['mode'] == 'native':
+
+        return min(16 if memory_mib < 30000 else 48, pending)
 
 
     if block.get('rlt_fp32') and memory_mib < 30000:
@@ -96,7 +99,8 @@ def run(args):
     fixed = mode.startswith('f')
     loops = int(mode[1]) if fixed else 4
     fp32 = block.get('rlt_fp32', False)
-    official = fixed and not fp32
+    native = mode == 'native'
+    official = native or (fixed and not fp32)
     dtype = 'bfloat16' if official else 'float32'
     settings = dict(input_sha256=args.sha256, mode=mode, loops=loops, dtype=dtype, cap=block['cap'],
                     model_hashes=block['hashes'], threshold=block['threshold'], context=block['context'],
@@ -126,7 +130,11 @@ def run(args):
     print(time.strftime('%FT%T'), 'pending', len(todo), flush=True)
     opts = dict(model=model, gpu=gpu['uuid'], log_path=dest/'actor.log', loops=loops,
                 max_model_len=block['context'], dtype=dtype, max_num_seqs=block['slots'])
-    if official:
+    if native:
+        actor = ServeWorkerClient(**opts, policy='native', native_threshold=block['threshold'],
+                          memory_fraction=.81 if gpu['memory_total_MiB'] < 30000 else .9,
+                          attention_backend='FLASHINFER', python_bin=ROOT/'runtime_envs/vllm026/bin/python')
+    elif official:
         actor = ServeWorkerClient(**opts, policy='fixed', memory_fraction=.9, attention_backend='FLASHINFER',
                           python_bin=ROOT/'runtime_envs/vllm026/bin/python')
     else:
@@ -146,7 +154,11 @@ def run(args):
         info = actor.runtime
         assert info['weight_dtype'] == dtype and info['executed_loops'] == loops
         if official:
-            assert info['native_fixed_student'] and info['vllm_version'].startswith('0.26.')
+            assert info['vllm_version'].startswith('0.26.')
+            if native:
+                assert info['native_readout'] and info['native_threshold'] == block['threshold']
+            else:
+                assert info['native_fixed_student']
         else:
             assert info['kv_layout'] == 'last_exited' and info['kv_dtype'] == dtype
             assert info.get('refresh_layer0_kv', False) is refresh
@@ -160,23 +172,28 @@ def run(args):
         for offset in range(0, len(todo), wave):
             keys = todo[offset:offset+wave]
             reqs = [jobs[k] for k in keys]
-            results = (actor.iter_fixed_responses(reqs) if official else
+            results = (actor.iter_fixed_responses(reqs) if official and fixed else
                        ((j,r) for j,r,_ in actor.iter_responses(reqs)))
             for j, r in results:
                 k, req = keys[j], reqs[j]
                 t = r['token_ids']
-                d = [loops]*len(t) if official else r['exit_depths']
+                d = [loops]*len(t) if official and fixed else r['exit_depths']
                 assert k not in seen and 0 < len(t) == len(d) <= block['cap']
                 assert d[0] == loops and set(d) <= set(range(req['min_loops'], loops + 1))
                 if fixed:
                     assert set(d) == {loops}
-                cost = loops*len(req['input_ids']) + sum(d[1:])
+                executed = r['execution_depths'] if native else d
+                if native:
+                    assert executed == [4]*len(t)
+                cost = loops*len(req['input_ids']) + sum(executed[1:])
                 assert r.get('executed_token_loops', cost) == cost
                 finish = r['finish_reason']
                 assert finish in ('stop','length','repetition')
                 assert finish != 'length' or len(t) == block['cap']
                 row = dict(id=k[0], sample=k[1], seed=req['seed'], prompt_tokens=len(req['input_ids']),
                            token_ids=t, exit_depths=d, finish=finish, cost=cost)
+                if native:
+                    row['execution_depths'] = executed
                 print(json.dumps(row,separators=(',',':')),file=stream)
                 seen.add(k)
                 if len(seen)%10 == 0 or len(seen) == len(jobs):
