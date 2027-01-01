@@ -17,6 +17,8 @@ from scripts.run_bench import select_gpus
 
 GROUPS = ('mf3', 'm05', 'm50', 'm70', 'm90') + tuple(
     f'b{route}{val}' for route in ('n', 'r') for val in ('05', '40', '50', '70', '90'))
+THINKING_BBH_GROUPS = tuple(
+    f'b{route}{val:02d}' for route in ('n', 'r') for val in (5, 10, 15, 20, 25, 30, 40, 50, 70, 90))
 
 
 def digest(path):
@@ -41,7 +43,8 @@ def run(args):
     assert digest(args.inputs) == args.sha256
     assert len(questions) == len({q['id'] for q in questions}) == n
     assert data['suite'] == group[0] and 0 <= args.start < args.end <= n
-    model = ROOT / 'models' / ('Ouro-1.4B-Thinking' if math else 'Ouro-1.4B')
+    thinking = math or getattr(args, 'bbh_thinking', False)
+    model = ROOT / 'models' / ('Ouro-1.4B-Thinking' if thinking else 'Ouro-1.4B')
     dest = args.output
     dest.mkdir(exist_ok=True, parents=True)
     lock = (dest / 'run.lock').open('a')
@@ -150,11 +153,16 @@ def run(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--group', required=True, choices=GROUPS)
+    parser.add_argument('--group', required=True, choices=sorted(set(GROUPS + THINKING_BBH_GROUPS)))
+    parser.add_argument('--bbh-thinking', action='store_true',
+                        help='Use the Thinking checkpoint with the same frozen BBH prompts and sampling protocol.')
     parser.add_argument('--inputs', type=Path, required=True)
     parser.add_argument('--sha256', required=True)
     parser.add_argument('--gpu')
     parser.add_argument('--start', type=int, required=True)
     parser.add_argument('--end', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.group not in (THINKING_BBH_GROUPS if args.bbh_thinking else GROUPS):
+        parser.error('Group does not match the chosen evaluation protocol')
+    run(args)
